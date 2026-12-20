@@ -724,13 +724,13 @@ impl DeltaScan {
             return Ok(None);
         };
 
-        let scan_plan =
-            KernelScanPlan::try_new(self.snapshot.snapshot(), None, &[], &self.config, None)?;
-        let stream = || self.scan_metadata_stream(&scan_plan, engine, None);
-
-        scan::resolve_file_selection(selection, &scan_plan, stream)
-            .await
-            .map(Some)
+        let snapshot = self.snapshot.snapshot();
+        scan::resolve_file_selection(selection, snapshot.inner.table_root(), || {
+            let plan = KernelScanPlan::try_new(snapshot, None, &[], &self.config, None)?;
+            Ok(self.scan_metadata_stream(&plan, engine, None))
+        })
+        .await
+        .map(Some)
     }
 
     /// Start building a scan/table provider with a fluent [`TableProviderBuilder`].

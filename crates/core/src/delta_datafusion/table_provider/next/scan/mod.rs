@@ -748,11 +748,10 @@ pub(super) async fn replay_deletion_vectors(
 
 pub(super) async fn resolve_file_selection(
     selection: &FileSelection,
-    scan_plan: &KernelScanPlan,
-    stream: impl FnOnce() -> ScanMetadataStream,
+    table_root: &Url,
+    stream: impl FnOnce() -> Result<ScanMetadataStream>,
 ) -> Result<ResolvedFileSelection> {
-    let requested_file_ids =
-        resolve_input_file_ids_on_blocking_pool(selection, scan_plan.scan.table_root()).await?;
+    let requested_file_ids = resolve_input_file_ids_on_blocking_pool(selection, table_root).await?;
     // The scan's own replay applies the requested ids and an inactive one matches no file;
     // only `Error` must know which are missing, which costs a second full replay.
     if requested_file_ids.is_empty()
@@ -764,15 +763,11 @@ pub(super) async fn resolve_file_selection(
             selection.missing_file_policy,
         ));
     }
-    let stream = stream();
+    let stream = stream()?;
 
     let mut missing_file_ids = requested_file_ids;
-    let selected_active_file_ids = collect_selected_active_file_ids(
-        scan_plan.scan.table_root(),
-        stream,
-        &mut missing_file_ids,
-    )
-    .await?;
+    let selected_active_file_ids =
+        collect_selected_active_file_ids(table_root, stream, &mut missing_file_ids).await?;
     let mut missing_file_ids: Vec<_> = missing_file_ids.into_iter().collect();
     missing_file_ids.sort_unstable();
 
@@ -2114,16 +2109,10 @@ mod tests {
     async fn test_resolve_empty_file_selection_does_not_poll_metadata_stream() -> TestResult {
         let log_store = TestTables::Simple.table_builder()?.build_storage()?;
         let snapshot = Snapshot::try_new(&log_store, None).await?;
-        let scan_plan =
-            KernelScanPlan::try_new(&snapshot, None, &[], &DeltaScanConfig::default(), None)?;
-        let stream: ScanMetadataStream = Box::pin(futures::stream::poll_fn(|_| {
-            panic!("unexpected metadata stream poll for empty file selection")
-        }));
-
         let resolved = resolve_file_selection(
             &FileSelection::from_file_paths(Vec::<String>::new()),
-            &scan_plan,
-            || stream,
+            snapshot.inner.table_root(),
+            || panic!("empty selection must not build a scan plan"),
         )
         .await?;
 
@@ -2137,12 +2126,10 @@ mod tests {
     async fn test_resolve_ignore_selection_skips_the_second_replay() -> TestResult {
         let log_store = TestTables::Simple.table_builder()?.build_storage()?;
         let snapshot = Snapshot::try_new(&log_store, None).await?;
-        let scan_plan =
-            KernelScanPlan::try_new(&snapshot, None, &[], &DeltaScanConfig::default(), None)?;
         let selection = FileSelection::from_file_paths(["part-00000-a.parquet"])
             .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
 
-        let resolved = resolve_file_selection(&selection, &scan_plan, || -> ScanMetadataStream {
+        let resolved = resolve_file_selection(&selection, snapshot.inner.table_root(), || {
             panic!("an Ignore selection must not replay the snapshot to resolve itself")
         })
         .await?;
