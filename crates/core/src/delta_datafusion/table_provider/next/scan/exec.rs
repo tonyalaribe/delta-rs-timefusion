@@ -12,7 +12,7 @@ use arrow::array::{RecordBatch, StringArray};
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, UInt16Type};
 use arrow_array::StringViewArray;
-use arrow_array::{Array, ArrayRef, BooleanArray, UInt64Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, UInt64Array};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::error::{DataFusionError, Result};
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -99,6 +99,27 @@ fn consume_dv_mask(mask: &[bool], offset: &mut usize, batch_num_rows: usize) -> 
     *offset += count;
     selection.resize(batch_num_rows, true);
     Some(selection)
+}
+
+fn is_dv_position(field: &FieldRef) -> bool {
+    field.name() == super::DV_POSITION
+        && field
+            .try_extension_type::<parquet::arrow::RowNumber>()
+            .is_ok()
+}
+
+/// Parquet row numbers are zero-based within each file, even after pruning.
+/// As in consume_dv_mask, a short vector leaves the tail visible.
+fn filtered_dv_mask(mask: &[bool], positions: &Int64Array) -> Result<Option<BooleanArray>> {
+    if positions.null_count() != 0 || positions.values().iter().any(|&i| i < 0) {
+        return internal_err!("invalid physical row number in a deletion vector scan");
+    }
+    let keep = positions
+        .values()
+        .iter()
+        .map(|&i| mask.get(i as usize).copied().unwrap_or(true))
+        .collect::<BooleanArray>();
+    Ok((keep.false_count() != 0).then_some(keep))
 }
 
 /// Physical execution plan for scanning Delta tables.
@@ -263,11 +284,16 @@ impl DeltaScanExec {
         self.has_deletion_vectors() || self.scan_plan.contract.retained_row_index_field().is_some()
     }
 
+    fn reads_dv_positions(&self) -> bool {
+        self.has_deletion_vectors() && super::parquet_filter(&self.scan_plan, true).is_some()
+    }
+
     fn validate_dv_child_topology(&self, input: &Arc<dyn ExecutionPlan>) -> Result<()> {
         fn visit(
             plan: &Arc<dyn ExecutionPlan>,
             expected: &super::PhysicalFileIdentityMap,
             masks: &HashMap<String, Vec<bool>>,
+            positions: bool,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
             if let Some(fetch) = plan.fetch() {
@@ -276,16 +302,16 @@ impl DeltaScanExec {
                 );
             }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(coalesce.input(), expected, masks, observed);
+                return visit(coalesce.input(), expected, masks, positions, observed);
             }
             // Like coalescing, an ordered merge interleaves partitions but keeps each input's
             // row order, so per-file positional masks stay aligned (fetch is rejected above).
             if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
-                return visit(merge.input(), expected, masks, observed);
+                return visit(merge.input(), expected, masks, positions, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, masks, observed)?;
+                    visit(input, expected, masks, positions, observed)?;
                 }
                 return Ok(());
             }
@@ -310,8 +336,19 @@ impl DeltaScanExec {
                     "DeltaScanExec requires a locked file group layout during sequential deletion vector scans"
                 );
             }
-            // A pushed filter skips rows, so it is only sound on files no keep-mask indexes.
+            if positions
+                && (!config
+                    .file_source
+                    .table_schema()
+                    .virtual_columns()
+                    .iter()
+                    .any(is_dv_position)
+                    || !plan.schema().fields().last().is_some_and(is_dv_position))
+            {
+                return plan_err!("filtered deletion vector scan lost the Parquet row number");
+            }
             if config.file_source.filter().is_some()
+                && !positions
                 && config
                     .file_groups
                     .iter()
@@ -377,7 +414,13 @@ impl DeltaScanExec {
             )
         })?;
         let mut observed = HashSet::new();
-        visit(input, expected, masks, &mut observed)?;
+        visit(
+            input,
+            expected,
+            masks,
+            self.reads_dv_positions(),
+            &mut observed,
+        )?;
         if observed.len() != expected.len() {
             return plan_err!("DeltaScanExec sequential deletion vector scan lacks selected files");
         }
@@ -508,7 +551,7 @@ impl ExecutionPlan for DeltaScanExec {
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         // A round-robin repartition below would split files across streams.
-        vec![!self.has_deletion_vectors()]
+        vec![!self.consumes_row_positions()]
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -597,6 +640,7 @@ impl ExecutionPlan for DeltaScanExec {
             baseline_metrics: BaselineMetrics::new(&self.metrics, partition),
             transforms: Arc::clone(&self.transforms),
             selection_vectors: self.dv_state.selection_vectors().cloned(),
+            reads_dv_positions: self.reads_dv_positions(),
             selection_vector_offsets: HashMap::new(),
             public_file_ids: Arc::clone(&self.public_file_ids),
             input_file_id_column: self.input_file_id_column.clone(),
@@ -665,7 +709,7 @@ impl ExecutionPlan for DeltaScanExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        if self.has_deletion_vectors() {
+        if self.consumes_row_positions() {
             return Ok(FilterDescription::all_unsupported(
                 &parent_filters,
                 &self.children(),
@@ -755,6 +799,7 @@ struct DeltaScanStream {
     transforms: Arc<HashMap<String, ExpressionRef>>,
     /// Selection vectors to be applied to data read from individual files
     selection_vectors: Option<Arc<HashMap<String, Vec<bool>>>>,
+    reads_dv_positions: bool,
     /// Cursors belong to this execution, not the reusable plan.
     selection_vector_offsets: HashMap<String, usize>,
     /// Public file paths keyed by compact scan file id.
@@ -803,18 +848,41 @@ impl DeltaScanStream {
         file_id_idx: usize,
     ) -> Result<RecordBatch> {
         let raw_num_rows = batch.num_rows();
-        let selection = self
+        let mut batch = batch;
+        let mask = self
             .selection_vectors
             .as_ref()
-            .and_then(|masks| masks.get(&file_id))
-            .and_then(|mask| {
-                let offset = self
-                    .selection_vector_offsets
-                    .entry(file_id.clone())
-                    .or_default();
-                consume_dv_mask(mask, offset, raw_num_rows)
+            .and_then(|masks| masks.get(&file_id));
+        let selection = if self.reads_dv_positions {
+            if !batch
+                .schema_ref()
+                .fields()
+                .last()
+                .is_some_and(is_dv_position)
+            {
+                return internal_err!("missing Parquet row number for deletion vector scan");
+            }
+            let positions = batch.remove_column(batch.num_columns() - 1);
+            let positions = positions
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| internal_datafusion_err!("invalid Parquet row number type"))?;
+            match mask {
+                Some(mask) => filtered_dv_mask(mask, positions)?,
+                None => None,
+            }
+        } else {
+            mask.and_then(|m| {
+                consume_dv_mask(
+                    m,
+                    self.selection_vector_offsets
+                        .entry(file_id.clone())
+                        .or_default(),
+                    raw_num_rows,
+                )
             })
-            .map(BooleanArray::from);
+            .map(BooleanArray::from)
+        };
         let mut batch = if let Some(selection) = &selection {
             filter_record_batch(&batch, selection)?
         } else {
@@ -1904,6 +1972,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filtered_dv_scans_use_file_positions_after_parquet_pushdown() -> TestResult {
+        let table = open_fs_path(DV_TABLE_PATH);
+        let mut config = SessionConfig::new().with_batch_size(2);
+        config.options_mut().execution.parquet.pushdown_filters = true;
+        let session = datafusion::prelude::SessionContext::new_with_config(config);
+        let provider = table
+            .table_provider()
+            .with_session(Arc::new(session.state()))
+            .with_pushdown_with_deletion_vectors(true)
+            .await?;
+
+        // Only physical row 1 (228) survives the mask in [25, 228, 692, 604, 95].
+        // Both filters drop the first row. A cursor would resurrect 692 or 604.
+        for (lower, expected) in [(100_i64, vec![228_i64]), (500, vec![])] {
+            let scan = provider
+                .scan(
+                    &session.state(),
+                    Some(&vec![1]),
+                    &[col("int").gt(lit(lower))],
+                    None,
+                )
+                .await?;
+            let exec = scan.downcast_ref::<DeltaScanExec>().expect("Delta scan");
+            assert!(exec.reads_dv_positions());
+            for _ in 0..2 {
+                let plan = datafusion::physical_plan::execution_plan::reset_plan_states(
+                    Arc::clone(&scan),
+                )?;
+                let batches = collect(plan, session.task_ctx()).await?;
+                let values = batches
+                    .iter()
+                    .flat_map(|b| {
+                        b.column(0)
+                            .as_primitive::<arrow::datatypes::Int64Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(values, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_dv_masks_keep_the_short_tail_and_reject_invalid_positions() {
+        let keep = [true, false, false];
+        let selection = filtered_dv_mask(&keep, &Int64Array::from(vec![1, 3, 5])).unwrap();
+        assert_eq!(
+            selection.unwrap(),
+            BooleanArray::from(vec![false, true, true])
+        );
+        assert!(filtered_dv_mask(&keep, &Int64Array::from(vec![-1])).is_err());
+        assert!(filtered_dv_mask(&keep, &Int64Array::from(vec![None])).is_err());
+    }
+
+    #[tokio::test]
     async fn test_dv_scan_rejects_unsafe_pushdowns() -> TestResult {
         let table = open_fs_path(DV_TABLE_PATH);
         let provider = table.table_provider().await?;
@@ -2326,6 +2452,7 @@ mod tests {
             baseline_metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             transforms: Arc::new(HashMap::new()),
             selection_vectors: Some(Arc::new(selection_vectors)),
+            reads_dv_positions: false,
             selection_vector_offsets: HashMap::new(),
             public_file_ids: Arc::new(public_file_ids),
             input_file_id_column,

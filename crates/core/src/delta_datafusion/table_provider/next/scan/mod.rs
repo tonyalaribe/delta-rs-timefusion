@@ -928,6 +928,25 @@ fn normalize_dv_keep_mask_for_api(
     Ok(mask)
 }
 
+const DV_POSITION: &str = "__tf_dv_position";
+
+fn parquet_filter(plan: &KernelScanPlan, masked: bool) -> Option<&Expr> {
+    let predicate = plan.parquet_predicate.as_ref()?;
+    if plan
+        .table_configuration()
+        .is_feature_enabled(&TableFeature::RowTracking)
+        || plan.contract.retained_row_index_field().is_some()
+        || (masked
+            && plan
+                .parquet_predicate_schema
+                .field_with_name(DV_POSITION)
+                .is_ok())
+    {
+        return None;
+    }
+    Some(predicate)
+}
+
 async fn get_data_scan_plan(
     session: &dyn Session,
     scan_plan: KernelScanPlan,
@@ -943,7 +962,6 @@ async fn get_data_scan_plan(
         metrics,
     } = replayed;
     let has_deletion_vectors = !dvs.is_empty();
-    let masked_file_ids: HashSet<String> = dvs.keys().cloned().collect();
     let mut partition_stats = HashMap::new();
 
     let dv_state = if has_deletion_vectors {
@@ -1004,73 +1022,29 @@ async fn get_data_scan_plan(
         .try_collect::<_, Vec<_>, _>()?;
     // Deletion-vector keep-masks are consumed POSITIONALLY against the rows the reader
     // emits; a row-skipping access plan would desynchronize them, so never combine the two.
-    if let Some(selections) =
-        row_ordinal_selections.filter(|s| !s.is_empty() && !has_deletion_vectors)
-    {
+    if let Some(selections) = row_ordinal_selections.filter(|s| {
+        !s.is_empty()
+            && !has_deletion_vectors
+            && scan_plan.contract.retained_row_index_field().is_none()
+    }) {
         attach_row_ordinal_access_plans(session, &mut partitioned_files, selections).await?;
     }
 
-    // Deletion vectors are applied as per-file keep-masks indexed by ROW POSITION
-    // (`exec::consume_dv_mask`), so a file that carries a keep-mask must NOT get the
-    // predicate pushed: pushdown filters rows before the mask is applied, shifting
-    // positions so the mask hides the wrong rows (a deleted row reappears). Only the
-    // MASKED files lose it: withholding it scan-wide made one masked file strip the
-    // predicate (time bound included) from every sibling in the window. Retained row
-    // indexes count physical rows too, so they keep the whole scan unpushed.
-    // Row tracking: not sure exactly how kernel implements it yet, so never push.
-    let table_config = scan_plan.table_configuration();
-    let predicate = (!table_config.is_feature_enabled(&TableFeature::RowTracking))
-        .then_some(scan_plan.parquet_predicate.as_ref())
-        .flatten();
-    let retains_row_index = scan_plan.contract.retained_row_index_field().is_some();
-    let (masked, unmasked): (Vec<_>, Vec<_>) = partitioned_files.into_iter().partition(|(_, f)| {
-        has_deletion_vectors
-            && (retains_row_index
-                || f.partition_values
-                    .first()
-                    .and_then(scalar_file_id)
-                    .is_some_and(|id| masked_file_ids.contains(id)))
-    });
-    let file_id_field = scan_plan.contract.file_id_field.clone();
-    let mut pq_plans = Vec::new();
-    for (files, predicate) in [(masked, None), (unmasked, predicate)] {
-        if files.is_empty() {
-            continue;
-        }
-        let files_by_store = files
-            .into_iter()
-            .into_group_map()
-            .into_iter()
-            .map(|(store, files)| (store, files, has_deletion_vectors));
-        pq_plans.push(
-            get_read_plan(
-                session,
-                files_by_store,
-                &scan_plan.parquet_read_schema,
-                &scan_plan.parquet_predicate_schema,
-                limit,
-                &file_id_field,
-                predicate,
-            )
-            .await?,
-        );
-    }
-    let pq_plan = match pq_plans.len() {
-        0 => {
-            get_read_plan(
-                session,
-                std::iter::empty(),
-                &scan_plan.parquet_read_schema,
-                &scan_plan.parquet_predicate_schema,
-                limit,
-                &file_id_field,
-                None,
-            )
-            .await?
-        }
-        1 => pq_plans.remove(0),
-        _ => UnionExec::try_new(pq_plans)?,
-    };
+    let files_by_store = partitioned_files
+        .into_iter()
+        .into_group_map()
+        .into_iter()
+        .map(|(store, files)| (store, files, has_deletion_vectors));
+    let pq_plan = get_read_plan(
+        session,
+        files_by_store,
+        &scan_plan.parquet_read_schema,
+        &scan_plan.parquet_predicate_schema,
+        limit,
+        &scan_plan.contract.file_id_field,
+        parquet_filter(&scan_plan, has_deletion_vectors),
+    )
+    .await?;
 
     let transforms = Arc::new(transforms);
     let public_file_ids = Arc::new(public_file_ids);
@@ -1304,9 +1278,16 @@ async fn get_read_plan(
         // NOTE: In the "next" provider, DataFusion's Parquet scan partition fields are file-id
         // only. Delta partition columns/values are injected via kernel transforms and handled
         // above Parquet, so they are not part of the Parquet partition schema here.
-        let table_schema = TableSchema::builder(parquet_read_schema.clone())
-            .with_table_partition_cols(vec![file_id_field.clone()])
-            .build();
+        let mut table_schema = TableSchema::builder(parquet_read_schema.clone())
+            .with_table_partition_cols(vec![file_id_field.clone()]);
+        if has_deletion_vectors && predicate.is_some() {
+            // The parquet decoder tracks physical offsets through row group, page
+            // and predicate pruning. A cursor over emitted rows cannot do that.
+            let field = arrow_schema::Field::new(DV_POSITION, DataType::Int64, true)
+                .with_extension_type(parquet::arrow::RowNumber);
+            table_schema = table_schema.with_virtual_columns(vec![Arc::new(field)]);
+        }
+        let table_schema = table_schema.build();
         let full_table_schema = table_schema.table_schema().clone();
         // Positional deletion-vector masks require physical file order.
         let mut file_source = ParquetSource::new(table_schema)
@@ -1314,10 +1295,6 @@ async fn get_read_plan(
             .with_table_parquet_options(pq_options.clone())
             .with_parquet_file_reader_factory(reader_factory);
 
-        // TODO(roeap); we might be able to also push selection vectors into the read plan
-        // by creating parquet access plans. However we need to make sure this does not
-        // interfere with other delta features like row ids.
-        // Callers withhold `predicate` from DV-masked files (see `get_data_scan_plan`).
         if let Some(pred) = predicate {
             // One non-convertible conjunct (e.g. a UDF like `text_match`) must not discard the
             // whole parquet predicate: bind each top-level AND term independently and push the
@@ -1327,6 +1304,11 @@ async fn get_read_plan(
                 Ok(adapter) => {
                     let rewritten = datafusion::logical_expr::utils::split_conjunction(pred)
                         .into_iter()
+                        // Re-evaluating broad pattern disjunctions before the mask
+                        // costs a second full pass. Keep comparisons and key lists.
+                        .filter(|term| !has_deletion_vectors
+                            || matches!(term, Expr::BinaryExpr(b) if !b.op.is_logic_operator())
+                            || matches!(term, Expr::InList(_)))
                         .filter_map(|term| {
                             state
                                 .create_physical_expr(term.clone(), &parquet_predicate_df_schema)
