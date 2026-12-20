@@ -1115,6 +1115,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_metrics_preserve_the_input_sort_in_a_partition() -> TestResult {
+        let input = SessionContext::new()
+            .sql("SELECT * FROM (VALUES (1, 'p'), (2, 'p')) AS src(id, part) ORDER BY id DESC")
+            .await?
+            .into_optimized_plan()?;
+        let table = DeltaTable::new_in_memory()
+            .write(vec![])
+            .with_input_plan(input)
+            .with_partition_columns(["part"])
+            .await?;
+        let stored = query_table(&table, "SELECT id FROM test").await?;
+        assert_batches_eq!(
+            ["+----+", "| id |", "+----+", "| 2  |", "| 1  |", "+----+"],
+            &stored
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_write_partitioned_parallel_writers() {
         let batch = get_record_batch(None, false);
 

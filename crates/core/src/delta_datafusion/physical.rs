@@ -90,6 +90,12 @@ impl ExecutionPlan for MetricObserverExec {
         self.parent.properties()
     }
 
+    // The observer forwards each batch unchanged. Otherwise DataFusion can
+    // remove the sort underlying the writer's declared parquet ordering.
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.parent]
     }
