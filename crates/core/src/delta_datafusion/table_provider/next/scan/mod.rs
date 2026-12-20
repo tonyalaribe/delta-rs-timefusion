@@ -930,6 +930,23 @@ fn normalize_dv_keep_mask_for_api(
 
 const DV_POSITION: &str = "__tf_dv_position";
 
+// A broad pattern disjunction pays for a second full pass. Keep cheap
+// equality disjunctions so a masked file never disables its siblings' filters.
+fn push_masked_term(term: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    match term {
+        Expr::InList(_) => true,
+        Expr::BinaryExpr(b) => {
+            !b.op.is_logic_operator()
+                || matches!(
+                    term.exists(|e| Ok(matches!(e, Expr::Like(_) | Expr::SimilarTo(_)))),
+                    Ok(false)
+                )
+        }
+        _ => false,
+    }
+}
+
 fn parquet_filter(plan: &KernelScanPlan, masked: bool) -> Option<&Expr> {
     let predicate = plan.parquet_predicate.as_ref()?;
     if plan
@@ -1304,11 +1321,7 @@ async fn get_read_plan(
                 Ok(adapter) => {
                     let rewritten = datafusion::logical_expr::utils::split_conjunction(pred)
                         .into_iter()
-                        // Re-evaluating broad pattern disjunctions before the mask
-                        // costs a second full pass. Keep comparisons and key lists.
-                        .filter(|term| !has_deletion_vectors
-                            || matches!(term, Expr::BinaryExpr(b) if !b.op.is_logic_operator())
-                            || matches!(term, Expr::InList(_)))
+                        .filter(|term| !has_deletion_vectors || push_masked_term(term))
                         .filter_map(|term| {
                             state
                                 .create_physical_expr(term.clone(), &parquet_predicate_df_schema)
@@ -1564,6 +1577,16 @@ mod tests {
     };
 
     use super::{plan::build_parquet_predicate_schema, *};
+
+    #[test]
+    fn masked_filter_keeps_disjunctions_of_equalities() {
+        let kind = col("kind").eq(lit("server"));
+        let name = col("name");
+        assert!(push_masked_term(
+            &kind.clone().or(name.clone().eq(lit("http")))
+        ));
+        assert!(!push_masked_term(&kind.or(name.like(lit("%http")))));
+    }
 
     #[test]
     fn test_partitioned_files_to_file_groups_respects_dictionary_cardinality_limit() {
