@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::FileWriter;
+use bytes::Bytes;
 use delta_kernel::FileMeta;
 use delta_kernel::actions::{Metadata, Protocol};
 use delta_kernel::log_segment::{LogSegment, LogSegmentFiles};
@@ -72,9 +73,15 @@ impl MaterializedFilesPolicyWire {
 
 #[derive(Serialize, Deserialize)]
 struct MaterializedFilesWire {
+    #[serde(flatten)]
+    metadata: MaterializedMetadata,
+    batches: Bytes,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MaterializedMetadata {
     version: delta_kernel::Version,
     scope: MaterializedFilesScopeWire,
-    batches: Vec<u8>,
     #[serde(default)]
     identity: Option<SnapshotIdentity>,
     #[serde(default)]
@@ -90,11 +97,13 @@ impl MaterializedFilesWire {
         }
 
         Ok(Self {
-            version: value.identity.version,
-            scope: value.scope.into(),
-            batches: serialize_batches(value.batches.as_ref())?,
-            identity: Some(value.identity.clone()),
-            policy: Some(value.policy.into()),
+            metadata: MaterializedMetadata {
+                version: value.identity.version,
+                scope: value.scope.into(),
+                identity: Some(value.identity.clone()),
+                policy: Some(value.policy.into()),
+            },
+            batches: serialize_batches(value.batches.as_ref())?.into(),
         })
     }
 
@@ -102,7 +111,7 @@ impl MaterializedFilesWire {
         self,
         owning_snapshot: &Snapshot,
     ) -> Result<Option<MaterializedFiles>, String> {
-        let Some(scope) = self.scope.into_materialized() else {
+        let Some(scope) = self.metadata.scope.into_materialized() else {
             tracing::trace!(
                 snapshot_version = owning_snapshot.version(),
                 "dropping materialized snapshot cache with unsupported scope"
@@ -110,7 +119,7 @@ impl MaterializedFilesWire {
             return Ok(None);
         };
         let expected_policy = owning_snapshot.materialized_files_policy();
-        let (identity, policy) = match (self.identity, self.policy) {
+        let (identity, policy) = match (self.metadata.identity, self.metadata.policy) {
             (Some(identity), Some(policy)) => {
                 let Some(policy) = policy.into_materialized() else {
                     tracing::trace!(
@@ -142,12 +151,12 @@ impl MaterializedFilesWire {
             }
         };
 
-        if self.version != identity.version
+        if self.metadata.version != identity.version
             || !identity.is_for(owning_snapshot)
             || policy != expected_policy
         {
             tracing::trace!(
-                wire_version = self.version,
+                wire_version = self.metadata.version,
                 identity_version = identity.version,
                 snapshot_version = owning_snapshot.version(),
                 wire_policy = ?policy,
@@ -216,8 +225,8 @@ fn serialize_batches(batches: &[arrow_array::RecordBatch]) -> Result<Vec<u8>, St
     Ok(buffer)
 }
 
-fn deserialize_batches(data: Vec<u8>) -> Result<Vec<arrow_array::RecordBatch>, String> {
-    if data.is_empty() {
+fn deserialize_batches(data: impl AsRef<[u8]>) -> Result<Vec<arrow_array::RecordBatch>, String> {
+    if data.as_ref().is_empty() {
         return Ok(vec![]);
     }
 
@@ -271,7 +280,7 @@ impl Serialize for Snapshot {
             .as_ref()
             .map(|f| FileMetaSerde::from(&f.location));
 
-        let mut seq = serializer.serialize_seq(None)?;
+        let mut seq = serializer.serialize_seq(Some(10))?;
 
         seq.serialize_element(&self.version())?;
         seq.serialize_element(&self.inner.table_root())?;
@@ -386,25 +395,40 @@ impl<'de> Visitor<'de> for SnapshotVisitor {
             .next_element()?
             .ok_or_else(|| de::Error::invalid_length(8, &self))?;
         // Legacy writers stored config in slot 9. Current writers store the optional cache there.
-        let slot: Option<serde_json::Value> = seq.next_element()?.unwrap_or(None);
-        let (materialized_files, legacy_config): (
-            Option<MaterializedFilesWire>,
-            Option<LegacySnapshotConfig>,
-        ) = match slot {
-            Some(value)
-                if value.get("requireFiles").is_some() || value.get("require_files").is_some() =>
-            {
-                let config = serde_json::from_value(value).map_err(de::Error::custom)?;
-                (seq.next_element()?.unwrap_or(None), Some(config))
-            }
-            value => (
-                value
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(de::Error::custom)?,
-                None,
-            ),
-        };
+        // Keep the IPC stream out of the untagged metadata. Staging one Serde
+        // value per byte can cost many times the size of the snapshot.
+        #[derive(Deserialize)]
+        struct Slot {
+            batches: Option<Bytes>,
+            #[serde(flatten)]
+            metadata: SlotMetadata,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum SlotMetadata {
+            Legacy(LegacySnapshotConfig),
+            Cache(Box<MaterializedMetadata>),
+        }
+
+        let (materialized_files, legacy_config) =
+            match seq.next_element::<Option<Slot>>()?.flatten() {
+                Some(Slot {
+                    metadata: SlotMetadata::Legacy(config),
+                    ..
+                }) => (seq.next_element()?.unwrap_or(None), Some(config)),
+                Some(Slot {
+                    metadata: SlotMetadata::Cache(metadata),
+                    batches,
+                }) => (
+                    Some(MaterializedFilesWire {
+                        metadata: *metadata,
+                        batches: batches.ok_or_else(|| de::Error::missing_field("batches"))?,
+                    }),
+                    None,
+                ),
+                None => (None, None),
+            };
 
         let ascending_commit_files = ascending_commit_files
             .into_iter()
@@ -511,7 +535,7 @@ impl Serialize for EagerSnapshot {
     where
         S: serde::Serializer,
     {
-        let mut seq = serializer.serialize_seq(None)?;
+        let mut seq = serializer.serialize_seq(Some(1))?;
         seq.serialize_element(&self.snapshot)?;
         seq.end()
     }

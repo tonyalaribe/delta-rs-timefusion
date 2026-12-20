@@ -3118,6 +3118,17 @@ mod tests {
         assert_eq!(actual.version(), snapshot.version());
         assert_eq!(actual.metadata().id(), snapshot.metadata().id());
 
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&snapshot, &mut bytes)?;
+        let mut input = bytes.as_slice();
+        let actual: EagerSnapshot = ciborium::from_reader(&mut input)?;
+        assert!(input.is_empty(), "snapshot left an unterminated sequence");
+        assert_eq!(
+            actual.log_data().num_files(),
+            snapshot.log_data().num_files()
+        );
+        assert_eq!(actual.snapshot().identity(), snapshot.snapshot().identity());
+
         Ok(())
     }
 

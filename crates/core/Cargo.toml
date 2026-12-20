@@ -54,7 +54,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
 # "stdlib"
-bytes = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
 chrono = { workspace = true, default-features = false, features = ["clock"] }
 regex = { workspace = true }
 thiserror = { workspace = true }
@@ -103,6 +103,7 @@ validator = { version = "0.19", features = ["derive"] }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["prettyprint"]}
+ciborium = "0.2"
 criterion = "0.5"
 ctor = "0"
 deltalake-test = { path = "../test" }
