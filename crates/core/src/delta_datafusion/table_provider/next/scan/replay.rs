@@ -468,6 +468,18 @@ fn apply_file_selection(
     // Kernel allows a shorter selection vector; missing entries are implicitly true.
     selection_vector.resize(batch.num_rows(), true);
 
+    filter_selection(&batch, table_root, file_selection, &mut selection_vector)?;
+    scan_data.scan_files =
+        FilteredEngineData::try_new(Box::new(ArrowEngineData::new(batch)), selection_vector)?;
+    Ok(scan_data)
+}
+
+pub(super) fn filter_selection(
+    batch: &RecordBatch,
+    table_root: &Url,
+    file_selection: &HashSet<String>,
+    selection_vector: &mut [bool],
+) -> DeltaResult<()> {
     for (idx, select) in selection_vector.iter_mut().enumerate() {
         if *select {
             let file_url = parse_path(
@@ -478,9 +490,7 @@ fn apply_file_selection(
         }
     }
 
-    scan_data.scan_files =
-        FilteredEngineData::try_new(Box::new(ArrowEngineData::new(batch)), selection_vector)?;
-    Ok(scan_data)
+    Ok(())
 }
 
 fn visit_scan_file(ctx: &mut ScanContext, scan_file: ScanFile) {

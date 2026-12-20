@@ -797,6 +797,28 @@ async fn resolve_input_file_ids_on_blocking_pool(
         .map_err(DataFusionError::from)
 }
 
+// Filter the same snapshot before replay parses file statistics. The replay still
+// enforces the selection, including any adds outside the materialized seed.
+pub(super) fn selected_seed(
+    batches: &[RecordBatch],
+    root: &Url,
+    files: &HashSet<String>,
+) -> Option<Arc<[RecordBatch]>> {
+    // A broad selection costs more to resolve twice than it saves in replay.
+    if files.len() > batches.iter().map(RecordBatch::num_rows).sum::<usize>() / 2 {
+        return None;
+    }
+    let mut selected = Vec::new();
+    for batch in batches {
+        let mut mask = vec![true; batch.num_rows()];
+        replay::filter_selection(batch, root, files, &mut mask).ok()?;
+        if mask.contains(&true) {
+            selected.push(arrow::compute::filter_record_batch(batch, &mask.into()).ok()?);
+        }
+    }
+    Some(selected.into())
+}
+
 async fn collect_selected_active_file_ids(
     table_root: &Url,
     mut stream: ScanMetadataStream,

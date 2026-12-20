@@ -509,12 +509,16 @@ impl Scan {
         &self,
         engine: Arc<dyn Engine>,
         materialized_files: Option<&Arc<MaterializedFiles>>,
+        select: impl FnOnce(&[RecordBatch]) -> Option<Arc<[RecordBatch]>>,
     ) -> SendableScanMetadataStream {
         let predicate = self.physical_predicate();
         match materialized_files.and_then(|materialized_files| {
             materialized_files.pinned_seed(self.snapshot(), predicate.as_deref())
         }) {
-            Some(materialized_seed) => {
+            Some(mut materialized_seed) => {
+                if let Some(selected) = select(&materialized_seed.batches) {
+                    materialized_seed.batches = selected;
+                }
                 crate::delta_datafusion::parquet_metrics::record_replay_seed_rows(
                     materialized_seed
                         .batches

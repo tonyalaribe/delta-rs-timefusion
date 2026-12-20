@@ -684,7 +684,8 @@ impl DeltaScan {
             return Ok(Vec::new());
         }
 
-        let stream = self.scan_metadata_stream(&scan_plan, engine.clone());
+        let stream =
+            self.scan_metadata_stream(&scan_plan, engine.clone(), resolved_file_selection.as_ref());
         scan::replay_deletion_vectors(
             engine,
             &scan_plan,
@@ -699,10 +700,19 @@ impl DeltaScan {
         &self,
         scan_plan: &KernelScanPlan,
         engine: Arc<dyn Engine>,
+        selection: Option<&ResolvedFileSelection>,
     ) -> SendableScanMetadataStream {
-        scan_plan
-            .scan
-            .scan_metadata_seeded(engine, self.snapshot.snapshot().materialized_files())
+        scan_plan.scan.scan_metadata_seeded(
+            engine,
+            self.snapshot.snapshot().materialized_files(),
+            |batches| {
+                scan::selected_seed(
+                    batches,
+                    scan_plan.scan.table_root(),
+                    &selection?.active_file_ids,
+                )
+            },
+        )
     }
 
     async fn resolve_file_selection(
@@ -716,7 +726,7 @@ impl DeltaScan {
 
         let scan_plan =
             KernelScanPlan::try_new(self.snapshot.snapshot(), None, &[], &self.config, None)?;
-        let stream = || self.scan_metadata_stream(&scan_plan, engine);
+        let stream = || self.scan_metadata_stream(&scan_plan, engine, None);
 
         scan::resolve_file_selection(selection, &scan_plan, stream)
             .await
@@ -780,7 +790,8 @@ impl TableProvider for DeltaScan {
             .resolve_file_selection(self.file_selection.as_ref(), engine.clone())
             .await?;
         record_plan_phase(PlanPhase::FileSelection, started);
-        let stream = self.scan_metadata_stream(&scan_plan, engine.clone());
+        let stream =
+            self.scan_metadata_stream(&scan_plan, engine.clone(), resolved_file_selection.as_ref());
 
         scan::execution_plan(
             &self.config,
@@ -1995,6 +2006,37 @@ mod tests {
         let fresh = Snapshot::try_new(&log_store, None).await?;
         let session = Arc::new(create_session().into_inner());
         let state = session.state_ref().read().clone();
+        let selected = table
+            .snapshot()?
+            .log_data()
+            .iter()
+            .find(|f| f.path_raw().contains("project=p1/"))
+            .unwrap()
+            .path_raw()
+            .to_owned();
+        let seeds = || crate::delta_datafusion::parquet_metrics::snapshot().replay_seed_rows;
+        for (path, expected) in [(selected.as_str(), 1), ("missing.parquet", 0)] {
+            let selection = FileSelection::from_file_paths([path])
+                .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
+            let provider = DeltaScan::new(eager.clone(), config.clone())?
+                .with_log_store(log_store.clone())
+                .with_file_selection(selection);
+            let before = seeds();
+            let plan = provider
+                .scan(&state, None, std::slice::from_ref(&pinned), None)
+                .await?;
+            let batches = datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected
+            );
+            assert_eq!(
+                seeds() - before,
+                expected as u64,
+                "only seed requested files from the pinned partition"
+            );
+        }
+
         for filter in [pinned.clone(), pinned.and(col("value").gt(lit(5)))] {
             let mut results = vec![];
             for snapshot in [SnapshotWrapper::from(eager.clone()), fresh.clone().into()] {
