@@ -2518,7 +2518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_target_row_ordinal_scan_plan_coalesces_repartitioned_input() {
+    async fn test_target_row_ordinal_scan_plan_keeps_one_file_whole() {
         let schema = get_arrow_schema(&None);
         let table = setup_table(None).await;
         let table = write_data(table, &schema).await;
@@ -2548,7 +2548,10 @@ mod tests {
             .create_physical_plan(&target)
             .await
             .expect("physical plan builds");
-        assert_retained_row_index_scan_coalesces_partitioned_child(&physical, 4);
+        assert_retained_row_index_scan_has_single_partition_child(&physical);
+        // Joining four byte-range streams does not restore physical row order.
+        let child = retained_row_index_delta_scan_child(&physical);
+        assert!(child.is::<datafusion_datasource::source::DataSourceExec>());
     }
 
     #[tokio::test]
@@ -2702,35 +2705,6 @@ mod tests {
             child.properties().partitioning.partition_count(),
             1,
             "retained row-index DeltaScanExec must receive a single-partition child: {}",
-            displayable(plan.as_ref()).indent(true)
-        );
-    }
-
-    fn assert_retained_row_index_scan_coalesces_partitioned_child(
-        plan: &Arc<dyn ExecutionPlan>,
-        expected_partition_count: usize,
-    ) {
-        let child = retained_row_index_delta_scan_child(plan);
-        assert_eq!(
-            child.name(),
-            "CoalescePartitionsExec",
-            "retained row-index DeltaScanExec should coalesce partitioned input: {}",
-            displayable(plan.as_ref()).indent(true)
-        );
-
-        let coalesce_children = child.children();
-        assert_eq!(
-            coalesce_children.len(),
-            1,
-            "CoalescePartitionsExec should have one child"
-        );
-        assert_eq!(
-            coalesce_children[0]
-                .properties()
-                .partitioning
-                .partition_count(),
-            expected_partition_count,
-            "expected retained row-index scan to coalesce a partitioned child: {}",
             displayable(plan.as_ref()).indent(true)
         );
     }

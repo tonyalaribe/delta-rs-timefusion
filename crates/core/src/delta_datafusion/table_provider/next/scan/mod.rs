@@ -995,10 +995,12 @@ async fn get_data_scan_plan(
         public_file_ids,
         metrics,
     } = replayed;
-    let has_deletion_vectors = !dvs.is_empty();
+    // Even the first DV needs whole files. Coalescing byte-range scans
+    // into one stream can interleave row groups before we number them.
+    let sequential = !dvs.is_empty() || scan_plan.contract.retained_row_index_field().is_some();
     let mut partition_stats = HashMap::new();
 
-    let dv_state = if has_deletion_vectors {
+    let dv_state = if sequential {
         let physical_file_identities = files
             .iter()
             .enumerate()
@@ -1056,11 +1058,7 @@ async fn get_data_scan_plan(
         .try_collect::<_, Vec<_>, _>()?;
     // Deletion-vector keep-masks are consumed POSITIONALLY against the rows the reader
     // emits; a row-skipping access plan would desynchronize them, so never combine the two.
-    if let Some(selections) = row_ordinal_selections.filter(|s| {
-        !s.is_empty()
-            && !has_deletion_vectors
-            && scan_plan.contract.retained_row_index_field().is_none()
-    }) {
+    if let Some(selections) = row_ordinal_selections.filter(|s| !s.is_empty() && !sequential) {
         attach_row_ordinal_access_plans(session, &mut partitioned_files, selections).await?;
     }
 
@@ -1068,7 +1066,7 @@ async fn get_data_scan_plan(
         .into_iter()
         .into_group_map()
         .into_iter()
-        .map(|(store, files)| (store, files, has_deletion_vectors));
+        .map(|(store, files)| (store, files, sequential));
     let pq_plan = get_read_plan(
         session,
         files_by_store,
@@ -1076,7 +1074,7 @@ async fn get_data_scan_plan(
         &scan_plan.parquet_predicate_schema,
         limit,
         &scan_plan.contract.file_id_field,
-        parquet_filter(&scan_plan, has_deletion_vectors),
+        parquet_filter(&scan_plan, sequential),
     )
     .await?;
 
@@ -1291,7 +1289,7 @@ async fn get_read_plan(
     let parquet_predicate_df_schema = parquet_predicate_schema.clone().to_dfschema()?;
     let adapter_factory = Arc::new(DeltaPhysicalExprAdapterFactory);
 
-    for (store_url, files, has_deletion_vectors) in files_by_store.into_iter() {
+    for (store_url, files, sequential) in files_by_store.into_iter() {
         let object_store = state.runtime_env().object_store(&store_url)?;
         crate::delta_datafusion::parquet_metrics::record_scan(
             files.len(),
@@ -1314,7 +1312,7 @@ async fn get_read_plan(
         // above Parquet, so they are not part of the Parquet partition schema here.
         let mut table_schema = TableSchema::builder(parquet_read_schema.clone())
             .with_table_partition_cols(vec![file_id_field.clone()]);
-        if has_deletion_vectors && predicate.is_some() {
+        if sequential && predicate.is_some() {
             // The parquet decoder tracks physical offsets through row group, page
             // and predicate pruning. A cursor over emitted rows cannot do that.
             let field = arrow_schema::Field::new(DV_POSITION, DataType::Int64, true)
@@ -1325,7 +1323,7 @@ async fn get_read_plan(
         let full_table_schema = table_schema.table_schema().clone();
         // Positional deletion-vector masks require physical file order.
         let mut file_source = ParquetSource::new(table_schema)
-            .with_repartitioning(!has_deletion_vectors)
+            .with_repartitioning(!sequential)
             .with_table_parquet_options(pq_options.clone())
             .with_parquet_file_reader_factory(reader_factory);
 
@@ -1338,7 +1336,7 @@ async fn get_read_plan(
                 Ok(adapter) => {
                     let rewritten = datafusion::logical_expr::utils::split_conjunction(pred)
                         .into_iter()
-                        .filter(|term| !has_deletion_vectors || push_masked_term(term))
+                        .filter(|term| !sequential || push_masked_term(term))
                         .filter_map(|term| {
                             state
                                 .create_physical_expr(term.clone(), &parquet_predicate_df_schema)
@@ -1428,9 +1426,9 @@ async fn get_read_plan(
                 FileScanConfigBuilder::new(store_url.clone(), Arc::new(file_source.clone()))
                     .with_file_groups(file_groups)
                     .with_statistics(statistics)
-                    .with_limit(if has_deletion_vectors { None } else { limit })
+                    .with_limit(if sequential { None } else { limit })
                     .with_expr_adapter(Some(adapter_factory.clone() as _));
-            if has_deletion_vectors {
+            if sequential {
                 builder = builder.with_output_partitioning(Some(
                     Partitioning::UnknownPartitioning(file_group_count),
                 ));

@@ -51,7 +51,7 @@ use crate::kernel::arrow::engine_ext::ExpressionEvaluatorExt;
 const DELTA_MATERIALIZED_PUSHDOWN_SENTINEL: &str =
     "__delta_rs_unpushable_delta_materialized_filter";
 
-/// Deletion-vector inputs for [`DeltaScanExec`].
+/// Physical row positions for masks and retained indexes in [`DeltaScanExec`].
 #[derive(Clone, Debug)]
 pub(super) enum DvExecutionState {
     NotPresent,
@@ -273,26 +273,22 @@ impl DeltaScanExec {
         }
     }
 
-    fn has_deletion_vectors(&self) -> bool {
-        self.dv_state.is_sequential()
-    }
-
     /// Whether rows below this node are consumed by physical position (deletion-vector masks,
     /// retained row indexes): its input must reach it file by file in reader order, so
     /// nothing may be sorted, split or repartitioned beneath it.
     pub fn consumes_row_positions(&self) -> bool {
-        self.has_deletion_vectors() || self.scan_plan.contract.retained_row_index_field().is_some()
+        self.dv_state.is_sequential()
+            || self.scan_plan.contract.retained_row_index_field().is_some()
     }
 
     fn reads_dv_positions(&self) -> bool {
-        self.has_deletion_vectors() && super::parquet_filter(&self.scan_plan, true).is_some()
+        self.consumes_row_positions() && super::parquet_filter(&self.scan_plan, true).is_some()
     }
 
     fn validate_dv_child_topology(&self, input: &Arc<dyn ExecutionPlan>) -> Result<()> {
         fn visit(
             plan: &Arc<dyn ExecutionPlan>,
             expected: &super::PhysicalFileIdentityMap,
-            masks: &HashMap<String, Vec<bool>>,
             positions: bool,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
@@ -301,17 +297,20 @@ impl DeltaScanExec {
                     "DeltaScanExec rejects child fetch limit {fetch} during sequential deletion vector scans"
                 );
             }
+            if plan.is::<super::EmptyExec>() {
+                return Ok(());
+            }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(coalesce.input(), expected, masks, positions, observed);
+                return visit(coalesce.input(), expected, positions, observed);
             }
             // Like coalescing, an ordered merge interleaves partitions but keeps each input's
             // row order, so per-file positional masks stay aligned (fetch is rejected above).
             if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
-                return visit(merge.input(), expected, masks, positions, observed);
+                return visit(merge.input(), expected, positions, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, masks, positions, observed)?;
+                    visit(input, expected, positions, observed)?;
                 }
                 return Ok(());
             }
@@ -347,22 +346,8 @@ impl DeltaScanExec {
             {
                 return plan_err!("filtered deletion vector scan lost the Parquet row number");
             }
-            if config.file_source.filter().is_some()
-                && !positions
-                && config
-                    .file_groups
-                    .iter()
-                    .flat_map(|g| g.iter())
-                    .any(|file| {
-                        file.partition_values
-                            .first()
-                            .and_then(|v| super::scalar_file_id(v))
-                            .is_none_or(|id| masks.contains_key(id))
-                    })
-            {
-                return plan_err!(
-                    "DeltaScanExec rejects file source filters over deletion-vector-masked files"
-                );
+            if config.file_source.filter().is_some() && !positions {
+                return plan_err!("DeltaScanExec cannot count physical rows after file filtering");
             }
 
             for group in &config.file_groups {
@@ -408,19 +393,8 @@ impl DeltaScanExec {
                 "DeltaScanExec deletion vector topology validation requires sequential state"
             )
         })?;
-        let masks = self.dv_state.selection_vectors().ok_or_else(|| {
-            internal_datafusion_err!(
-                "DeltaScanExec deletion vector validation requires sequential state"
-            )
-        })?;
         let mut observed = HashSet::new();
-        visit(
-            input,
-            expected,
-            masks,
-            self.reads_dv_positions(),
-            &mut observed,
-        )?;
+        visit(input, expected, self.reads_dv_positions(), &mut observed)?;
         if observed.len() != expected.len() {
             return plan_err!("DeltaScanExec sequential deletion vector scan lacks selected files");
         }
@@ -483,7 +457,7 @@ impl DeltaScanExec {
         }
 
         stats.column_statistics = new_stats;
-        if self.has_deletion_vectors() {
+        if self.consumes_row_positions() {
             // Child statistics describe physical Parquet rows. This node reports conservative
             // bounds unless the DV index contains numRecords.
             stats = stats.to_inexact();
@@ -576,7 +550,7 @@ impl ExecutionPlan for DeltaScanExec {
             return plan_err!("DeltaScan: wrong number of children {}", children.len());
         }
         let input = children.remove(0);
-        if self.has_deletion_vectors() {
+        if self.consumes_row_positions() {
             self.validate_dv_child_topology(&input)?;
         }
         match options.children_properties {
@@ -602,9 +576,7 @@ impl ExecutionPlan for DeltaScanExec {
         target_partitions: usize,
         config: &ConfigOptions,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if self.scan_plan.contract.retained_row_index_field().is_some()
-            || self.has_deletion_vectors()
-        {
+        if self.consumes_row_positions() {
             // A DeltaScanStream stores row ordinals and DV cursors for one execution partition.
             // DataFusion can split a file across streams after repartitioning.
             return Ok(None);
@@ -659,11 +631,11 @@ impl ExecutionPlan for DeltaScanExec {
     }
 
     fn supports_limit_pushdown(&self) -> bool {
-        !self.has_deletion_vectors() && self.input.supports_limit_pushdown()
+        !self.consumes_row_positions() && self.input.supports_limit_pushdown()
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
-        if self.has_deletion_vectors() {
+        if self.consumes_row_positions() {
             CardinalityEffect::LowerEqual
         } else {
             CardinalityEffect::Equal
@@ -671,7 +643,7 @@ impl ExecutionPlan for DeltaScanExec {
     }
 
     fn fetch(&self) -> Option<usize> {
-        if self.has_deletion_vectors() {
+        if self.consumes_row_positions() {
             None
         } else {
             self.input.fetch()
@@ -679,7 +651,7 @@ impl ExecutionPlan for DeltaScanExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        if self.has_deletion_vectors() {
+        if self.consumes_row_positions() {
             return None;
         }
         let new_input = self.input.with_fetch(limit)?;
@@ -2487,7 +2459,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_required_input_distribution_tracks_retained_row_index_contract() -> TestResult {
-        let (_kernel_type, scan_plan) = int32_scan_plan().await?;
         let table = TestTables::Simple.table_builder()?.load().await?;
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
@@ -2505,16 +2476,13 @@ mod tests {
             "unexpected distribution: {distribution:?}"
         );
 
-        let retained_exec = DeltaScanExec::new(
-            retain_row_index(scan_plan, "row_ordinal"),
-            Arc::clone(&exec.input),
-            Arc::clone(&exec.transforms),
-            exec.dv_state.clone(),
-            Arc::clone(&exec.public_file_ids),
-            exec.partition_stats.clone(),
-            exec.metrics.clone(),
-        );
-
+        let provider = table
+            .table_provider()
+            .with_row_index_column("row_ordinal")
+            .await?;
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let retained_exec = scan.downcast_ref::<DeltaScanExec>().unwrap();
+        retained_exec.validate_dv_child_topology(&retained_exec.input)?;
         let distribution = retained_exec.input_distribution_requirements();
         assert!(
             matches!(
