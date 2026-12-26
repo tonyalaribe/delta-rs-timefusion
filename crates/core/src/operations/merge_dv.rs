@@ -105,7 +105,6 @@ pub async fn merge_update_with_deletion_vectors(
         .transpose()?;
     let commit = CommitBuilder::default()
         .with_actions(actions)
-        .with_operation_id(operation_id)
         .with_tolerate_concurrent_appends(op.tolerate_concurrent_appends)
         .build(
             Some(&snapshot),
