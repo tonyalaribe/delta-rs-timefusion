@@ -1602,6 +1602,8 @@ async fn test_no_conflict_for_remove_actions_in_other_partition() -> Result<(), 
         dt.snapshot()?.snapshot(),
         &filter,
         None,
+        None,
+        None,
         DeltaWriterProperties::default()
             .with_parquet_properties(WriterProperties::builder().build()),
         df_context.state(),
@@ -1671,7 +1673,9 @@ async fn test_conflict_for_remove_actions_with_commit_interval() -> Result<(), B
         OptimizeType::Compact,
         dt.snapshot()?.snapshot(),
         &[],
+        None,
         Some(target_size),
+        None,
         DeltaWriterProperties::default()
             .with_parquet_properties(WriterProperties::builder().build()),
         df_context.state(),
@@ -1731,6 +1735,8 @@ async fn test_zorder_conflict_for_remove_actions() -> Result<(), Box<dyn Error>>
         OptimizeType::ZOrder(vec!["x".to_string()]),
         dt.snapshot()?.snapshot(),
         &[],
+        None,
+        None,
         None,
         DeltaWriterProperties::default()
             .with_parquet_properties(WriterProperties::builder().build()),

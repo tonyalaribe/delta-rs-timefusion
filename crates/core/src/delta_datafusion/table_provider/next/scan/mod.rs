@@ -2498,6 +2498,7 @@ mod tests {
             None,
             Some(&selection),
             None,
+            None,
         )
         .await?;
 
@@ -3039,7 +3040,7 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_data.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -3167,7 +3168,7 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_data.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -3392,8 +3393,8 @@ mod tests {
             .push(wrap_file_id_value("second:///test_data.parquet"));
 
         let files_by_store = vec![
-            (store_url_1.as_object_store_url(), vec![file_1], false, None),
-            (store_url_2.as_object_store_url(), vec![file_2], false, None),
+            (store_url_1.as_object_store_url(), vec![file_1], false),
+            (store_url_2.as_object_store_url(), vec![file_2], false),
         ];
 
         let file_id_field =
@@ -3458,7 +3459,7 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_data.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -3522,7 +3523,7 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_rewrite_failure.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -3599,7 +3600,7 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_view_literal.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -3673,7 +3674,7 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_sql_literal.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -3748,7 +3749,7 @@ mod tests {
             "memory:///test_column_mapping_pushdown.parquet",
         ));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));
@@ -3835,7 +3836,7 @@ mod tests {
         file.partition_values
             .push(wrap_file_id_value("memory:///test_binary_view.parquet"));
 
-        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false, None)];
+        let files_by_store = vec![(store_url.as_object_store_url(), vec![file], false)];
 
         let file_id_field =
             crate::delta_datafusion::file_id::file_id_field(Some(FILE_ID_COLUMN_DEFAULT));

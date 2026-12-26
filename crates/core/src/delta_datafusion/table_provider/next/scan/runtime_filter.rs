@@ -163,7 +163,7 @@ impl RuntimeScanFilePruner {
     async fn matching_files(&self, predicates: &[Expr]) -> DeltaResult<Vec<bool>> {
         let snapshot = &self.snapshot;
         let (predicate, _) =
-            process_filters(predicates, snapshot.table_configuration(), &self.config)?;
+            process_filters(predicates, snapshot.table_configuration(), &self.config, true)?;
         let Some(predicate) = predicate else {
             return Ok(vec![true; self.file_indexes.len()]);
         };
@@ -175,7 +175,7 @@ impl RuntimeScanFilePruner {
             .with_stats_materialization(FileStatsMaterialization::query(StatsProjection::none()))
             .build()?;
         let stream =
-            scan.scan_metadata_seeded(Arc::clone(&self.engine), snapshot.materialized_files());
+            scan.scan_metadata_seeded(Arc::clone(&self.engine), snapshot.materialized_files(), |_| None);
 
         let mut keep = vec![false; self.file_indexes.len()];
         super::for_each_selected_file(scan.table_root(), stream, |file_url| {

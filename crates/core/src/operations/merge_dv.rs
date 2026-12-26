@@ -20,20 +20,18 @@ use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlanBuilder, col};
 use datafusion::physical_plan::collect;
 use parquet::file::properties::WriterProperties;
-use uuid::Uuid;
 
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::SchemaRef;
 
 use crate::kernel::transaction::CommitBuilder;
 use crate::kernel::{Action, Add, EagerSnapshot};
-use crate::logstore::LogStoreRef;
+use crate::datafile::DeltaWriterProperties;
+use crate::logstore::{LogStoreRef, with_operation};
 use crate::operations::delete::DV_ROW_INDEX_COL;
 use crate::operations::deletion_vectors::{FileDeletion, write_deletion_vectors};
-use crate::operations::write::WriterStatsConfig;
-use crate::operations::write::{configs::WriteExecOptions, execution::write_execution_plan};
+use crate::operations::write::execution::write_execution_plan;
 use crate::protocol::DeltaOperation;
-use crate::table::config::TablePropertiesExt as _;
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
 
@@ -87,35 +85,30 @@ pub async fn merge_update_with_deletion_vectors(
 ) -> DeltaResult<(DeltaTable, u64)> {
     let log_store = table.log_store();
     let snapshot = table.snapshot()?.snapshot().clone();
-    let operation_id = Uuid::new_v4();
-
-    let (actions, num_updated) =
-        collect_merge_dv_actions(&log_store, &snapshot, session, &op, operation_id).await?;
-    if actions.is_empty() {
-        return Ok((
-            DeltaTable::new_with_state(log_store, DeltaTableState { snapshot }),
-            0,
-        ));
-    }
-
-    let predicate = op
-        .target_predicate
-        .as_ref()
-        .map(crate::delta_datafusion::expr::fmt_expr_to_sql)
-        .transpose()?;
-    let commit = CommitBuilder::default()
-        .with_actions(actions)
-        .with_tolerate_concurrent_appends(op.tolerate_concurrent_appends)
-        .build(
-            Some(&snapshot),
-            log_store.clone(),
-            DeltaOperation::Update { predicate },
-        )
-        .await?;
-    Ok((
-        DeltaTable::new_with_state(log_store, commit.snapshot()),
-        num_updated,
-    ))
+    let (state, num_updated) = with_operation(&log_store, |scoped| async move {
+        let (actions, num_updated) =
+            collect_merge_dv_actions(&scoped, &snapshot, session, &op).await?;
+        if actions.is_empty() {
+            return Ok((DeltaTableState { snapshot }, 0));
+        }
+        let predicate = op
+            .target_predicate
+            .as_ref()
+            .map(crate::delta_datafusion::expr::fmt_expr_to_sql)
+            .transpose()?;
+        let commit = CommitBuilder::default()
+            .with_actions(actions)
+            .with_tolerate_concurrent_appends(op.tolerate_concurrent_appends)
+            .build(
+                Some(&snapshot),
+                scoped,
+                DeltaOperation::Update { predicate },
+            )
+            .await?;
+        Ok((commit.snapshot(), num_updated))
+    })
+    .await?;
+    Ok((DeltaTable::new_with_state(log_store, state), num_updated))
 }
 
 /// Cap on distinct key values pushed as an IN-filter: past this the planner cost
@@ -175,7 +168,6 @@ async fn collect_merge_dv_actions(
     snapshot: &EagerSnapshot,
     session: &dyn Session,
     op: &MergeDvUpdate,
-    operation_id: Uuid,
 ) -> DeltaResult<(Vec<Action>, u64)> {
     // Prune candidate files with the target-only predicate (partition + stats skipping).
     let matched_adds =
@@ -194,9 +186,11 @@ async fn collect_merge_dv_actions(
             snapshot: snapshot.clone(),
         },
     );
-    let partition_cols = snapshot.metadata().partition_columns().to_vec();
-    let target_size = Some(snapshot.table_properties().target_file_size());
-    let stats_config = WriterStatsConfig::from_config(snapshot.table_configuration());
+    let mut writer_properties = DeltaWriterProperties::default();
+    if let Some(parquet) = &op.writer_properties {
+        writer_properties = writer_properties.with_parquet_properties(parquet.clone());
+    }
+    let writer_properties = writer_properties.apply_table_defaults(snapshot.table_configuration());
     let target_schema = snapshot.arrow_schema();
 
     let source = Arc::new(MemTable::try_new(
@@ -279,12 +273,8 @@ async fn collect_merge_dv_actions(
                 snapshot.table_configuration(),
                 session,
                 append_exec,
-                log_store.object_store(Some(operation_id)),
-                WriteExecOptions {
-                    target_file_size: target_size,
-                    write_batch_size: None,
-                    writer_properties: op.writer_properties.clone(),
-                },
+                log_store.object_store(),
+                writer_properties.clone(),
             )
             .await?;
             actions.append(&mut appended);

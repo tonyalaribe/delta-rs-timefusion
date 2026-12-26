@@ -87,7 +87,7 @@ async fn read_existing_dv(
     }
     let rel = dv_relative_path(desc)?;
     let bytes = log_store
-        .object_store(None)
+        .object_store()
         .get(&ObjectStorePath::from(rel.as_str()))
         .await?
         .bytes()
@@ -160,7 +160,7 @@ pub async fn write_deletion_vectors(
         let uuid = Uuid::new_v4();
         let rel = format!("deletion_vector_{uuid}.bin");
         log_store
-            .object_store(None)
+            .object_store()
             .put(&ObjectStorePath::from(rel.as_str()), buf.into())
             .await?;
         let descriptor = DeletionVectorDescriptor {
@@ -311,7 +311,7 @@ mod tests {
         let table = commit_dv(table, vec![1, 3, 5]).await?;
 
         // Locate the DV file written by the delete.
-        let store = table.log_store().object_store(None);
+        let store = table.log_store().object_store();
         let list: Vec<_> = store.list(None).try_collect::<Vec<_>>().await.unwrap();
         let dv_files: Vec<_> = list
             .iter()

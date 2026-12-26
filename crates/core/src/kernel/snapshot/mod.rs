@@ -1706,7 +1706,7 @@ impl EagerSnapshot {
         self.snapshot = self
             .snapshot
             .clone()
-            .advance_append(log_store.engine(None), version)
+            .advance_append(log_store.engine(), version)
             .await?;
         Ok(())
     }
@@ -1725,7 +1725,7 @@ impl EagerSnapshot {
         self.snapshot = self
             .snapshot
             .clone()
-            .advance_with_removes(log_store.engine(None), version, removed_paths)
+            .advance_with_removes(log_store.engine(), version, removed_paths)
             .await?;
         Ok(())
     }
@@ -1774,7 +1774,7 @@ impl EagerSnapshot {
         self.snapshot = self
             .snapshot
             .clone()
-            .advance_with_removes(log_store.engine(None), target, &removed_paths)
+            .advance_with_removes(log_store.engine(), target, &removed_paths)
             .await?;
         Ok(true)
     }
@@ -3684,7 +3684,7 @@ mod tests {
         let table = write_batch(table, get_record_batch(None, false)).await; // v1
         let table = write_batch(table, get_record_batch(None, false)).await; // v2
         // Checkpoint at v2 — newer than the v1 hint the catch-up carries forward.
-        crate::protocol::checkpoints::create_checkpoint(&table, None).await?;
+        crate::protocol::checkpoints::create_checkpoint(&table).await?;
         let table = write_batch(table, get_record_batch(None, false)).await; // v3
         let log_store = table.log_store();
         let target = table.version().unwrap();

@@ -543,8 +543,8 @@ impl ExecutionPlan for DeltaScanExec {
         target_partitions: usize,
         config: &ConfigOptions,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if self.scan_plan.contract.retained_row_index_field().is_some() {
-            // Retained row indexes need one stream to preserve physical row order.
+        if self.consumes_row_positions() {
+            // Row positions are only valid while each file stays whole.
             // DataFusion can split a file across streams after repartitioning.
             return Ok(None);
         }
@@ -595,8 +595,7 @@ impl ExecutionPlan for DeltaScanExec {
             input,
             baseline_metrics: BaselineMetrics::new(&self.metrics, partition),
             transforms: Arc::clone(&self.transforms),
-        if self.consumes_row_positions() {
-            // Row positions are only valid while each file stays whole.
+            entries: self.dv_state.entries().cloned(),
             public_file_ids: Arc::clone(&self.public_file_ids),
             input_file_id_column: self.input_file_id_column.clone(),
             file_id_column: self.file_id_column.clone(),

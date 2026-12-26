@@ -1048,7 +1048,9 @@ impl MergePlan {
         // Every commit depends on all files in the plan, so a file removed concurrently before
         // a later commit is still detected when there are multiple commits
         let read_files: Arc<[Add]> = match &operations {
-            OptimizeOperations::Compact(bins) => bins
+            OptimizeOperations::Compact(bins)
+            | OptimizeOperations::SortBy(_, bins)
+            | OptimizeOperations::SortByDedup(_, _, bins) => bins
                 .values()
                 .flat_map(|(_, bins)| bins.iter().flat_map(MergeBin::iter))
                 .cloned()
@@ -1162,7 +1164,6 @@ impl MergePlan {
                     snapshot,
                     log_store.clone(),
                     self.scan_config.clone(),
-                    Some(operation_id),
                 );
                 let task_parameters = self.task_parameters.clone();
                 let sort_columns = Arc::new(sort_columns);
@@ -1183,7 +1184,7 @@ impl MergePlan {
                             task_parameters.clone(),
                             partition,
                             files,
-                            log_store.object_store(Some(operation_id)),
+                            log_store.object_store(),
                             batch_stream,
                             // Bins are pre-packed to <= target_size, so each
                             // writes one sorted output file (no re-split).
@@ -1203,7 +1204,6 @@ impl MergePlan {
                     snapshot,
                     log_store.clone(),
                     self.scan_config.clone(),
-                    Some(operation_id),
                 );
                 let task_parameters = self.task_parameters.clone();
                 let mut sort_columns = sort_columns;
@@ -1236,7 +1236,7 @@ impl MergePlan {
                             task_parameters.clone(),
                             partition,
                             files,
-                            log_store.object_store(Some(operation_id)),
+                            log_store.object_store(),
                             batch_stream,
                             true,
                         ));
@@ -1951,13 +1951,11 @@ mod compact_planner_tests {
             .unwrap();
         let parameters = Arc::new(MergeTaskParameters {
             file_schema: schema,
-            writer_properties: WriterProperties::builder().build(),
+            writer_properties: DeltaWriterProperties::default(),
             input_parameters: OptimizeInput {
                 target_size: NonZeroU64::new(1_000_000).unwrap(),
                 predicate: None,
             },
-            num_indexed_cols: DataSkippingNumIndexedCols::NumColumns(1),
-            stats_columns: None,
             upload_budget: UploadBudget::new(1_000_000),
             sorted_output: false,
         });

@@ -286,7 +286,7 @@ impl ExtensionPlanner for UpdateMetricExtensionPlanner {
 /// column (casting to the target type) and pass every other column through unchanged.
 /// Rows are already filtered to the predicate, so no per-row conditional is needed.
 fn updated_row_expressions(
-    updates: &HashMap<String, Expr>,
+    updates: &Assignments,
     schema: &datafusion::common::DFSchema,
     safe_cast: bool,
 ) -> DeltaResult<Vec<Expr>> {
@@ -294,19 +294,21 @@ fn updated_row_expressions(
         .fields()
         .iter()
         .map(|field| {
-            let expr = match updates.get(field.name()) {
-                Some(expr) => {
-                    let target_type = field.data_type().clone();
-                    let update_expr = if expr.get_type(schema)? == target_type {
-                        expr.to_owned()
-                    } else if safe_cast {
-                        try_cast(expr.to_owned(), target_type)
-                    } else {
-                        cast(expr.to_owned(), target_type)
-                    };
-                    update_expr.alias(field.name())
+            let current = col(Column::from_name(field.name()));
+            let update_expr = updates.column_value(
+                field.name(),
+                field.data_type(),
+                Some((current.clone(), field.data_type())),
+                safe_cast,
+            )?;
+            let expr = match update_expr {
+                Some(expr) if expr.get_type(schema)? == *field.data_type() => {
+                    expr.alias(field.name())
                 }
-                None => col(Column::from_name(field.name())),
+                Some(expr) => {
+                    cast_expr(expr, field.data_type().clone(), safe_cast).alias(field.name())
+                }
+                None => current,
             };
             Ok::<_, DeltaTableError>(expr)
         })
@@ -387,12 +389,10 @@ async fn execute(
             snapshot.table_configuration(),
             session,
             physical_plan,
-            log_store.object_store(Some(operation_id)).clone(),
-            WriteExecOptions {
-                target_file_size: Some(snapshot.table_properties().target_file_size()),
-                write_batch_size: None,
-                writer_properties: writer_properties.clone(),
-            },
+            log_store.object_store(),
+            writer_properties
+                .clone()
+                .apply_table_defaults(snapshot.table_configuration()),
         )
         .await?;
         let appended = actions.len();
