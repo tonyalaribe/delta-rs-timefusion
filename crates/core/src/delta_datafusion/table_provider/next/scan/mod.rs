@@ -529,6 +529,10 @@ fn apply_footer_sort_stats(
             .statistics
             .get_or_insert_with(|| Arc::new(Statistics::new_unknown(read_schema)));
         let stats = Arc::make_mut(stats);
+        // Replay omits the per-column vector when no predicate needs it.
+        if stats.column_statistics.is_empty() {
+            stats.column_statistics = Statistics::unknown_column(read_schema);
+        }
         for (column, (min, max, null_count)) in per_column {
             let Some(column_stats) = stats.column_statistics.get_mut(column) else {
                 continue;
@@ -2285,6 +2289,22 @@ mod tests {
             repacked.output_ordering().is_some(),
             "repacked groups must keep the declared ordering through validation"
         );
+    }
+
+    #[test]
+    fn test_footer_sort_stats_fill_omitted_column_statistics() {
+        let mut files = vec![ordered_file("a", 0, 100), ordered_file("b", 50, 150)];
+        for file in &mut files {
+            Arc::make_mut(file.statistics.as_mut().unwrap()).column_statistics = Vec::new();
+        }
+        let bound = |v| ScalarValue::Int64(Some(v));
+        let footer = |min, max| Some(vec![(0, (bound(min), bound(max), 0))]);
+        apply_footer_sort_stats(
+            &mut files,
+            vec![footer(0, 100), footer(50, 150)],
+            &ts_schema(),
+        );
+        assert_eq!(stats_backed_prefix_len(&files, &ts_ordering(false)), 1);
     }
 
     #[test]
