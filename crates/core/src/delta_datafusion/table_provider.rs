@@ -21,7 +21,6 @@ use datafusion::{catalog::Session, common::HashSet, prelude::Expr};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use url::Url;
-use uuid::Uuid;
 
 use crate::delta_datafusion::table_provider::next::SnapshotWrapper;
 use crate::delta_datafusion::{DataFusionMixins as _, FindFilesExprProperties};
@@ -285,6 +284,7 @@ pub struct TableProviderBuilder {
     /// Opt in to parquet pushdown even under Deletion Vectors (read-only scans).
     pushdown_with_deletion_vectors: bool,
     row_ordinal_selections: Option<std::collections::HashMap<String, Vec<u64>>>,
+    runtime_file_filter: Option<next::RuntimeFileFilter>,
 }
 
 impl fmt::Debug for TableProviderBuilder {
@@ -298,6 +298,7 @@ impl fmt::Debug for TableProviderBuilder {
             .field("table_version", &self.table_version)
             .field("file_skipping_predicates", &self.file_skipping_predicates)
             .field("file_selection", &self.file_selection)
+            .field("runtime_file_filter", &self.runtime_file_filter)
             .finish()
     }
 }
@@ -321,6 +322,7 @@ impl TableProviderBuilder {
             file_selection: None,
             pushdown_with_deletion_vectors: false,
             row_ordinal_selections: None,
+            runtime_file_filter: None,
         }
     }
 
@@ -396,6 +398,14 @@ impl TableProviderBuilder {
         self
     }
 
+    /// Skip whole files during execution with the predicates that are set in `filter`.
+    ///
+    /// Like file skipping predicates, this never removes rows from a file that is read.
+    pub(crate) fn with_runtime_file_filter(mut self, filter: next::RuntimeFileFilter) -> Self {
+        self.runtime_file_filter = Some(filter);
+        self
+    }
+
     /// Restrict reads to Add action paths. File metadata comes from the selected snapshot.
     pub fn with_adds(self, adds: impl IntoIterator<Item = Add>) -> Self {
         self.with_file_selection(next::FileSelection::from_adds(adds))
@@ -437,6 +447,7 @@ impl TableProviderBuilder {
             file_selection,
             pushdown_with_deletion_vectors,
             row_ordinal_selections,
+            runtime_file_filter,
         } = self;
 
         let mut config = session
@@ -517,6 +528,10 @@ impl TableProviderBuilder {
             provider = provider.with_row_ordinal_selections(selections);
         }
 
+        if let Some(filter) = runtime_file_filter {
+            provider = provider.with_runtime_file_filter(filter);
+        }
+
         Ok(provider)
     }
 }
@@ -568,7 +583,6 @@ impl DeltaTable {
         crate::delta_datafusion::DeltaSessionExt::ensure_object_store_registered(
             session,
             self.log_store().as_ref(),
-            None,
         )
     }
 }
@@ -576,13 +590,8 @@ impl DeltaTable {
 pub(crate) fn update_datafusion_session(
     session: &dyn Session,
     log_store: &dyn LogStore,
-    operation_id: Option<Uuid>,
 ) -> DeltaResult<()> {
-    crate::delta_datafusion::DeltaSessionExt::ensure_object_store_registered(
-        session,
-        log_store,
-        operation_id,
-    )
+    crate::delta_datafusion::DeltaSessionExt::ensure_object_store_registered(session, log_store)
 }
 
 /// Physical scan wrapper used by DataFusion plan serialization.

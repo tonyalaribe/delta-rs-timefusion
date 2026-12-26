@@ -17,7 +17,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::error::{DataFusionError, Result};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
-    ColumnStatistics, HashMap, internal_datafusion_err, internal_err, plan_err,
+    ColumnStatistics, HashMap, exec_err, internal_datafusion_err, internal_err, plan_err,
 };
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
@@ -33,17 +33,20 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
     InputDistributionRequirements, PhysicalExpr, ReplaceChildrenOptions, Statistics,
     coalesce_partitions::CoalescePartitionsExec,
-    sorts::sort_preserving_merge::SortPreservingMergeExec, union::UnionExec,
+    sorts::sort_preserving_merge::SortPreservingMergeExec, stream::RecordBatchStreamAdapter,
+    union::UnionExec,
 };
 use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use delta_kernel::schema::DataType as KernelDataType;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::{EvaluationHandler, ExpressionRef};
+use deltalake_kernel_executor::query::scan::expr_adapter::DeltaPhysicalExprAdapterFactory;
+use futures::TryStreamExt as _;
 use futures::stream::{Stream, StreamExt};
 
-use super::expr_adapter::DeltaPhysicalExprAdapterFactory;
 use super::plan::KernelScanPlan;
+use super::runtime_filter::RuntimeScanFilePruner;
 use crate::delta_datafusion::file_id::file_id_field;
 use crate::kernel::ARROW_HANDLER;
 use crate::kernel::arrow::engine_ext::ExpressionEvaluatorExt;
@@ -55,32 +58,30 @@ const DELTA_MATERIALIZED_PUSHDOWN_SENTINEL: &str =
 #[derive(Clone, Debug)]
 pub(super) enum DvExecutionState {
     NotPresent,
-    Sequential {
-        /// Immutable keep masks shared by plans and executions.
-        selection_vectors: Arc<HashMap<String, Vec<bool>>>,
-        /// Expected object store and path for each file ID in the child plan.
+    Physical {
+        /// DV masks and Parquet row counts by scan file ID.
+        entries: Arc<HashMap<String, DeletionVectorEntry>>,
+        /// Object store and metadata for each child file ID.
         physical_file_identities: Arc<super::PhysicalFileIdentityMap>,
     },
 }
 
 impl DvExecutionState {
-    fn is_sequential(&self) -> bool {
-        matches!(self, Self::Sequential { .. })
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Physical { .. })
     }
 
-    fn selection_vectors(&self) -> Option<&Arc<HashMap<String, Vec<bool>>>> {
+    fn entries(&self) -> Option<&Arc<HashMap<String, DeletionVectorEntry>>> {
         match self {
             Self::NotPresent => None,
-            Self::Sequential {
-                selection_vectors, ..
-            } => Some(selection_vectors),
+            Self::Physical { entries, .. } => Some(entries),
         }
     }
 
     fn physical_file_identities(&self) -> Option<&super::PhysicalFileIdentityMap> {
         match self {
             Self::NotPresent => None,
-            Self::Sequential {
+            Self::Physical {
                 physical_file_identities,
                 ..
             } => Some(physical_file_identities),
@@ -88,38 +89,11 @@ impl DvExecutionState {
     }
 }
 
-/// Read one batch's keep-mask using an execution-local cursor.
-/// Missing trailing entries keep the row. The plan's mask never changes.
-fn consume_dv_mask(mask: &[bool], offset: &mut usize, batch_num_rows: usize) -> Option<Vec<bool>> {
-    let remaining = mask
-        .get(*offset..)
-        .filter(|remaining| !remaining.is_empty())?;
-    let count = remaining.len().min(batch_num_rows);
-    let mut selection = remaining[..count].to_vec();
-    *offset += count;
-    selection.resize(batch_num_rows, true);
-    Some(selection)
-}
-
-fn is_dv_position(field: &FieldRef) -> bool {
-    field.name() == super::DV_POSITION
-        && field
-            .try_extension_type::<parquet::arrow::RowNumber>()
-            .is_ok()
-}
-
-/// Parquet row numbers are zero-based within each file, even after pruning.
-/// As in consume_dv_mask, a short vector leaves the tail visible.
-fn filtered_dv_mask(mask: &[bool], positions: &Int64Array) -> Result<Option<BooleanArray>> {
-    if positions.null_count() != 0 || positions.values().iter().any(|&i| i < 0) {
-        return internal_err!("invalid physical row number in a deletion vector scan");
-    }
-    let keep = positions
-        .values()
-        .iter()
-        .map(|&i| mask.get(i as usize).copied().unwrap_or(true))
-        .collect::<BooleanArray>();
-    Ok((keep.false_count() != 0).then_some(keep))
+#[derive(Clone, Debug)]
+pub(super) struct DeletionVectorEntry {
+    pub keep_mask: Option<Vec<bool>>,
+    /// None for files without a DV.
+    pub row_count: Option<u64>,
 }
 
 /// Physical execution plan for scanning Delta tables.
@@ -129,14 +103,14 @@ fn filtered_dv_mask(mask: &[bool], positions: &Int64Array) -> Result<Option<Bool
 ///
 /// - **Column mapping**: Translates physical column names to logical names
 /// - **Partition values**: Materializes partition column values from file paths
-/// - **Deletion vectors**: Filters out deleted rows using per-file selection vectors
+/// - **Deletion vectors**: Filters deleted rows by physical position
 /// - **Schema evolution**: Handles missing columns and type coercion
 ///
 /// # Data Flow
 ///
 /// 1. Inner [`input`](Self::input) plan reads raw Parquet data
-/// 2. Per-file [`transforms`](Self::transforms) convert physical to logical schema
-/// 3. The scan applies deletion vectors before it returns rows
+/// 2. Deletion vectors filter rows by physical position
+/// 3. Per-file [`transforms`](Self::transforms) convert physical to logical schema
 /// 4. Result is cast to the projected scan contract's result schema
 #[derive(Clone, Debug)]
 pub struct DeltaScanExec {
@@ -159,6 +133,8 @@ pub struct DeltaScanExec {
     properties: Arc<PlanProperties>,
     /// Aggregated partition column statistics
     partition_stats: HashMap<String, ColumnStatistics>,
+    /// Selects the files to read when the scan starts, see [`super::RuntimeFileFilter`].
+    file_pruner: Option<Arc<RuntimeScanFilePruner>>,
 }
 
 impl DisplayAs for DeltaScanExec {
@@ -254,7 +230,15 @@ impl DeltaScanExec {
             input_file_id_column,
             file_id_column,
             properties,
+            file_pruner: None,
         }
+    }
+
+    /// Read only the files that `pruner` keeps. The scan then executes its input when it is
+    /// first polled, so that predicates set until then can skip files.
+    pub(super) fn with_file_pruner(mut self, pruner: Option<Arc<RuntimeScanFilePruner>>) -> Self {
+        self.file_pruner = pruner;
+        self
     }
 
     // Keep the metrics: they hold the file counts recorded during planning.
@@ -277,78 +261,69 @@ impl DeltaScanExec {
     /// retained row indexes): its input must reach it file by file in reader order, so
     /// nothing may be sorted, split or repartitioned beneath it.
     pub fn consumes_row_positions(&self) -> bool {
-        self.dv_state.is_sequential()
-            || self.scan_plan.contract.retained_row_index_field().is_some()
-    }
-
-    fn reads_dv_positions(&self) -> bool {
-        self.consumes_row_positions() && super::parquet_filter(&self.scan_plan, true).is_some()
+        self.dv_state.is_present() || self.scan_plan.contract.retained_row_index_field().is_some()
     }
 
     fn validate_dv_child_topology(&self, input: &Arc<dyn ExecutionPlan>) -> Result<()> {
+        if input.schema() != self.input.schema() {
+            return plan_err!("DV child schema differs from the planned schema");
+        }
+
+        fn collect_sources(plan: &Arc<dyn ExecutionPlan>, sources: &mut HashSet<usize>) {
+            if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
+                && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+            {
+                sources.insert(Arc::as_ptr(&config.file_source) as *const () as usize);
+            }
+            for child in plan.children() {
+                collect_sources(child, sources);
+            }
+        }
+
         fn visit(
             plan: &Arc<dyn ExecutionPlan>,
             expected: &super::PhysicalFileIdentityMap,
-            positions: bool,
+            sources: &HashSet<usize>,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
             if let Some(fetch) = plan.fetch() {
-                return plan_err!(
-                    "DeltaScanExec rejects child fetch limit {fetch} during sequential deletion vector scans"
-                );
+                return plan_err!("DV child has fetch limit {fetch}");
             }
             if plan.is::<super::EmptyExec>() {
                 return Ok(());
             }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(coalesce.input(), expected, positions, observed);
+                return visit(coalesce.input(), expected, sources, observed);
             }
-            // Like coalescing, an ordered merge interleaves partitions but keeps each input's
-            // row order, so per-file positional masks stay aligned (fetch is rejected above).
+            // Like coalescing, an ordered merge interleaves partitions but keeps every row's
+            // physical position, so per-file masks stay aligned (fetch is rejected above).
             if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
-                return visit(merge.input(), expected, positions, observed);
+                return visit(merge.input(), expected, sources, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, positions, observed)?;
+                    visit(input, expected, sources, observed)?;
                 }
                 return Ok(());
             }
             let Some(source_exec) = plan.downcast_ref::<DataSourceExec>() else {
-                return plan_err!(
-                    "DeltaScanExec rejects node {} during sequential deletion vector scans:\n{}",
-                    plan.name(),
-                    datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
-                );
+                return plan_err!("DV child contains unsupported node {}", plan.name());
             };
             let Some(config) = source_exec.data_source().downcast_ref::<FileScanConfig>() else {
-                return plan_err!(
-                    "DeltaScanExec requires FileScanConfig leaves during sequential deletion vector scans"
-                );
+                return plan_err!("DV child must use FileScanConfig");
             };
+            if !sources.contains(&(Arc::as_ptr(&config.file_source) as *const () as usize)) {
+                return plan_err!("DV child changed Parquet source");
+            }
             if !matches!(
                 config.output_partitioning,
                 Some(datafusion::physical_expr::Partitioning::UnknownPartitioning(partitions))
                     if partitions == config.file_groups.len()
             ) {
-                return plan_err!(
-                    "DeltaScanExec requires a locked file group layout during sequential deletion vector scans"
-                );
+                return plan_err!("DV child has invalid file group partitioning");
             }
-            if positions
-                && (!config
-                    .file_source
-                    .table_schema()
-                    .virtual_columns()
-                    .iter()
-                    .any(is_dv_position)
-                    || !plan.schema().fields().last().is_some_and(is_dv_position))
-            {
-                return plan_err!("filtered deletion vector scan lost the Parquet row number");
-            }
-            if config.file_source.filter().is_some() && !positions {
-                return plan_err!("DeltaScanExec cannot count physical rows after file filtering");
-            }
+            // The source identity check above admits only the filters planned with this scan.
+            // They may skip rows, but the position column still names each kept row.
 
             for group in &config.file_groups {
                 for file in group.iter() {
@@ -357,31 +332,23 @@ impl DeltaScanExec {
                         .first()
                         .and_then(|v| super::scalar_file_id(v))
                     else {
-                        return plan_err!(
-                            "A sequential deletion vector file lacks a compact file id"
-                        );
+                        return plan_err!("DV child file has no scan file ID");
                     };
                     if file.range.is_some() {
-                        return plan_err!(
-                            "Sequential deletion vector file id '{file_id}' uses a byte range"
-                        );
+                        return plan_err!("DV child file '{file_id}' uses a byte range");
                     }
                     let Some(expected_file) = expected.get(file_id) else {
-                        return plan_err!(
-                            "Sequential deletion vector scan received unknown file id '{file_id}'"
-                        );
+                        return plan_err!("DV child has unknown file ID '{file_id}'");
                     };
                     if expected_file.object_store_url != config.object_store_url
-                        || expected_file.location != file.object_meta.location
+                        || expected_file.object_meta != file.object_meta
                     {
                         return plan_err!(
-                            "Sequential deletion vector file id '{file_id}' has an unexpected store or location"
+                            "DV child file '{file_id}' changed store or object metadata"
                         );
                     }
                     if !observed.insert(file_id.to_owned()) {
-                        return plan_err!(
-                            "Sequential deletion vector file id '{file_id}' belongs to multiple child files"
-                        );
+                        return plan_err!("DV child repeats file ID '{file_id}'");
                     }
                 }
             }
@@ -389,14 +356,14 @@ impl DeltaScanExec {
         }
 
         let expected = self.dv_state.physical_file_identities().ok_or_else(|| {
-            internal_datafusion_err!(
-                "DeltaScanExec deletion vector topology validation requires sequential state"
-            )
+            internal_datafusion_err!("DV child validation requires physical state")
         })?;
         let mut observed = HashSet::new();
-        visit(input, expected, self.reads_dv_positions(), &mut observed)?;
+        let mut sources = HashSet::new();
+        collect_sources(&self.input, &mut sources);
+        visit(input, expected, &sources, &mut observed)?;
         if observed.len() != expected.len() {
-            return plan_err!("DeltaScanExec sequential deletion vector scan lacks selected files");
+            return plan_err!("DV child omits selected files");
         }
         Ok(())
     }
@@ -517,8 +484,8 @@ impl ExecutionPlan for DeltaScanExec {
             // Retained row indexes need one stream to preserve physical row order.
             InputDistributionRequirements::new(vec![Distribution::SinglePartition])
         } else {
-            // DV masks are positional per file, not per stream: the topology validator keeps
-            // every file whole in exactly one partition, so each partition masks its own files.
+            // DV masks follow each row's physical position, so every partition masks its own
+            // files and no coalesce (which would drop their ordering) is needed.
             InputDistributionRequirements::new(vec![Distribution::UnspecifiedDistribution])
         }
     }
@@ -576,8 +543,8 @@ impl ExecutionPlan for DeltaScanExec {
         target_partitions: usize,
         config: &ConfigOptions,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if self.consumes_row_positions() {
-            // A DeltaScanStream stores row ordinals and DV cursors for one execution partition.
+        if self.scan_plan.contract.retained_row_index_field().is_some() {
+            // Retained row indexes need one stream to preserve physical row order.
             // DataFusion can split a file across streams after repartitioning.
             return Ok(None);
         }
@@ -605,20 +572,35 @@ impl ExecutionPlan for DeltaScanExec {
             }
         }
 
+        // Some inputs open all files as soon as they are executed. With a file pruner, execute
+        // the input at the first poll, after the pruner has set the kept files in the input's
+        // predicate.
+        let input = match &self.file_pruner {
+            Some(pruner) => {
+                let pruner = Arc::clone(pruner);
+                let input = Arc::clone(&self.input);
+                let stream = futures::stream::once(async move {
+                    pruner.start().await?;
+                    input.execute(partition, context)
+                })
+                .try_flatten();
+                Box::pin(RecordBatchStreamAdapter::new(self.input.schema(), stream))
+            }
+            None => self.input.execute(partition, context)?,
+        };
+
         Ok(Box::pin(DeltaScanStream {
             scan_plan: Arc::clone(&self.scan_plan),
             kernel_type: Arc::clone(self.scan_plan.scan.logical_schema()).into(),
-            input: self.input.execute(partition, context)?,
+            input,
             baseline_metrics: BaselineMetrics::new(&self.metrics, partition),
             transforms: Arc::clone(&self.transforms),
-            selection_vectors: self.dv_state.selection_vectors().cloned(),
-            reads_dv_positions: self.reads_dv_positions(),
-            selection_vector_offsets: HashMap::new(),
+        if self.consumes_row_positions() {
+            // Row positions are only valid while each file stays whole.
             public_file_ids: Arc::clone(&self.public_file_ids),
             input_file_id_column: self.input_file_id_column.clone(),
             file_id_column: self.file_id_column.clone(),
             row_index_field: self.scan_plan.contract.retained_row_index_field(),
-            row_index_by_file: HashMap::new(),
             pending: VecDeque::new(),
             schema_adapter: super::SchemaAdapter::new(Arc::clone(
                 &self.scan_plan.contract.result_schema,
@@ -769,11 +751,8 @@ struct DeltaScanStream {
     baseline_metrics: BaselineMetrics,
     /// Transforms to be applied to data read from individual files
     transforms: Arc<HashMap<String, ExpressionRef>>,
-    /// Selection vectors to be applied to data read from individual files
-    selection_vectors: Option<Arc<HashMap<String, Vec<bool>>>>,
-    reads_dv_positions: bool,
-    /// Cursors belong to this execution, not the reusable plan.
-    selection_vector_offsets: HashMap<String, usize>,
+    /// DV masks and Parquet row counts by scan file ID.
+    entries: Option<Arc<HashMap<String, DeletionVectorEntry>>>,
     /// Public file paths keyed by compact scan file id.
     public_file_ids: Arc<super::PublicFileIdMap>,
     /// File id column name carried by the input batches for per file correlation.
@@ -782,11 +761,6 @@ struct DeltaScanStream {
     file_id_column: Option<String>,
     /// Row index field included in projected output.
     row_index_field: Option<FieldRef>,
-    /// Per file ordinal state for this execution partition.
-    ///
-    /// `DataSourceExec` assigns whole `PartitionedFile`s to file groups. Each physical file has
-    /// one scan stream partition owner.
-    row_index_by_file: HashMap<String, u64>,
     pending: VecDeque<RecordBatch>,
     /// Cached schema adapter for efficient batch adaptation across batches
     schema_adapter: super::SchemaAdapter,
@@ -817,46 +791,57 @@ impl DeltaScanStream {
         &mut self,
         batch: RecordBatch,
         file_id: String,
-        file_id_idx: usize,
+        mut file_id_idx: usize,
     ) -> Result<RecordBatch> {
-        let raw_num_rows = batch.num_rows();
-        let mut batch = batch;
-        let mask = self
-            .selection_vectors
-            .as_ref()
-            .and_then(|masks| masks.get(&file_id));
-        let selection = if self.reads_dv_positions {
-            if !batch
-                .schema_ref()
-                .fields()
-                .last()
-                .is_some_and(is_dv_position)
-            {
-                return internal_err!("missing Parquet row number for deletion vector scan");
+        let mut row_index = None;
+        let mut batch = if let Some(entries) = &self.entries {
+            let entry = entries.get(&file_id).ok_or_else(|| {
+                DataFusionError::Execution(format!("unknown compact file id '{file_id}'"))
+            })?;
+            let position_idx = batch.schema().index_of(super::PHYSICAL_POSITION_COLUMN)?;
+            let mut filtered = if let Some(mask) = &entry.keep_mask {
+                let positions = batch
+                    .column(position_idx)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Int64Array>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("physical row position is not Int64".into())
+                    })?;
+                let selection = positions
+                    .iter()
+                    .map(|position| {
+                        let position = position.ok_or_else(|| {
+                            DataFusionError::Execution("null physical row position".into())
+                        })?;
+                        let position = u64::try_from(position).map_err(|_| {
+                            DataFusionError::Execution("negative physical row position".into())
+                        })?;
+                        if entry.row_count.is_some_and(|count| position >= count) {
+                            return exec_err!(
+                                "physical row position {position} exceeds file bounds"
+                            );
+                        }
+                        let index = usize::try_from(position).map_err(|_| {
+                            DataFusionError::Execution(
+                                "physical row position overflows usize".into(),
+                            )
+                        })?;
+                        // Kernel omits trailing live rows from DV masks.
+                        Ok(mask.get(index).copied().unwrap_or(true))
+                    })
+                    .collect::<Result<BooleanArray>>()?;
+                filter_record_batch(&batch, &selection)?
+            } else {
+                batch
+            };
+            if position_idx < file_id_idx {
+                file_id_idx -= 1;
             }
-            let positions = batch.remove_column(batch.num_columns() - 1);
-            let positions = positions
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| internal_datafusion_err!("invalid Parquet row number type"))?;
-            match mask {
-                Some(mask) => filtered_dv_mask(mask, positions)?,
-                None => None,
+            let positions = filtered.remove_column(position_idx);
+            if self.row_index_field.is_some() {
+                row_index = Some(one_based_row_index(&positions)?);
             }
-        } else {
-            mask.and_then(|m| {
-                consume_dv_mask(
-                    m,
-                    self.selection_vector_offsets
-                        .entry(file_id.clone())
-                        .or_default(),
-                    raw_num_rows,
-                )
-            })
-            .map(BooleanArray::from)
-        };
-        let mut batch = if let Some(selection) = &selection {
-            filter_record_batch(&batch, selection)?
+            filtered
         } else {
             batch
         };
@@ -898,57 +883,38 @@ impl DeltaScanStream {
             )
         }?;
 
-        self.append_row_index(result, &file_id, raw_num_rows, selection.as_ref())
-    }
-
-    /// Number physical rows before filtering, then retain the surviving positions.
-    fn append_row_index(
-        &mut self,
-        batch: RecordBatch,
-        file_id: &str,
-        raw_num_rows: usize,
-        selection: Option<&BooleanArray>,
-    ) -> Result<RecordBatch> {
-        let Some(row_index_field) = self.row_index_field.clone() else {
-            return Ok(batch);
+        let Some(field) = &self.row_index_field else {
+            return Ok(result);
         };
-
-        let row_count = u64::try_from(raw_num_rows).map_err(|_| {
-            internal_datafusion_err!("batch row count does not fit u64 while assigning row indexes")
-        })?;
-        let next_row_index = self
-            .row_index_by_file
-            .entry(file_id.to_string())
-            .or_default();
-        let end = next_row_index.checked_add(row_count).ok_or_else(|| {
-            internal_datafusion_err!(
-                "row index overflow while assigning row indexes for file '{file_id}'"
-            )
-        })?;
-
-        // The exclusive end bounds index + 1, including an empty batch at u64::MAX.
-        let positions = (*next_row_index..end).map(|index| index + 1);
-        let values: Vec<u64> = match selection {
-            // The mask comes from Vec<bool>, so it cannot contain nulls.
-            Some(selection) => positions
-                .zip(selection.values().iter())
-                .filter_map(|(index, keep)| keep.then_some(index))
-                .collect(),
-            None => positions.collect(),
-        };
-        *next_row_index = end;
-
-        let row_index: ArrayRef = Arc::new(UInt64Array::from(values));
-        let mut columns = batch.columns().to_vec();
+        let row_index = row_index
+            .ok_or_else(|| internal_datafusion_err!("row index scan has no physical positions"))?;
+        let mut columns = result.columns().to_vec();
         columns.push(row_index);
-        let mut fields = batch.schema().fields().to_vec();
-        fields.push(row_index_field);
-
+        let mut fields = result.schema().fields().to_vec();
+        fields.push(Arc::clone(field));
         Ok(RecordBatch::try_new(
             Arc::new(Schema::new(fields)),
             columns,
         )?)
     }
+}
+
+/// Retained row indexes are one-based physical positions. Rows removed by a deletion vector
+/// leave gaps: the DV writer uses these values to address rows in the file.
+fn one_based_row_index(positions: &ArrayRef) -> Result<ArrayRef> {
+    let indexes = positions
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| internal_datafusion_err!("physical row position is not Int64"))?
+        .iter()
+        .map(|position| {
+            position
+                .and_then(|p| u64::try_from(p).ok())
+                .map(|p| p + 1)
+                .ok_or_else(|| internal_datafusion_err!("invalid physical row position"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(UInt64Array::from(indexes)))
 }
 
 impl Stream for DeltaScanStream {
@@ -1148,7 +1114,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_nested() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/nested_types/delta");
+        let table = open_fs_path("../test/tests/data/nested_types");
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1173,7 +1139,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_file_id() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().with_file_column("file_id").await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1213,7 +1179,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_file_id_projection() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().with_file_column("file_id").await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1278,8 +1244,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gather_filters_for_pushdown_adapts_override_schema_predicates() -> TestResult {
-        let mut table =
-            open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let mut table = open_fs_path("../test/tests/data/multi_partitioned");
         table.load().await?;
 
         let provider = crate::delta_datafusion::table_provider::next::DeltaScan::new(
@@ -1322,7 +1287,7 @@ mod tests {
     #[tokio::test]
     async fn test_gather_filters_for_pushdown_rejects_delta_materialized_dynamic_filters()
     -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
         let scan = provider.scan(&session.state(), None, &[], None).await?;
@@ -1359,7 +1324,7 @@ mod tests {
     #[tokio::test]
     async fn test_gather_filters_for_pushdown_rejects_mixed_delta_materialized_dynamic_filters()
     -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
         let scan = provider.scan(&session.state(), None, &[], None).await?;
@@ -1543,7 +1508,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_file_id_groupby() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().with_file_column("file_id").await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1568,7 +1533,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_without_file_id() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().await?;
         let session = create_session().into_inner();
 
@@ -1594,7 +1559,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_file_id_all_data() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().with_file_column("file_id").await?;
         let session = create_session().into_inner();
 
@@ -1660,7 +1625,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_file_id_extract_filename() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().with_file_column("file_id").await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1696,7 +1661,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_file_id_multiple_files() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().with_file_column("file_id").await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1757,7 +1722,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_file_id_data_validation() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let table = open_fs_path("../test/tests/data/multi_partitioned");
         let provider = table.table_provider().with_file_column("file_id").await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1792,8 +1757,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_statistics() -> TestResult {
-        let mut table =
-            open_fs_path("../../dat/v0.0.3/reader_tests/generated/all_primitive_types/delta");
+        let mut table = open_fs_path("../test/tests/data/all_primitive_types");
         table.load().await?;
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
@@ -1844,8 +1808,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_statistics_column_mapping() -> TestResult {
-        let mut table =
-            open_fs_path("../../dat/v0.0.3/reader_tests/generated/column_mapping/delta");
+        let mut table = open_fs_path("../test/tests/data/column_mapping");
         table.load().await?;
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
@@ -1876,8 +1839,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_statistics_partitioned() -> TestResult {
-        let mut table =
-            open_fs_path("../../dat/v0.0.3/reader_tests/generated/multi_partitioned/delta");
+        let mut table = open_fs_path("../test/tests/data/multi_partitioned");
         table.load().await?;
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
@@ -1917,7 +1879,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_with_deletion_vectors() -> TestResult {
-        let table = open_fs_path("../../dat/v0.0.3/reader_tests/generated/deletion_vectors/delta");
+        let table = open_fs_path("../test/tests/data/deletion_vectors");
         let provider = table.table_provider().await?;
         let session = Arc::new(create_session().into_inner());
 
@@ -1967,7 +1929,6 @@ mod tests {
                 )
                 .await?;
             let exec = scan.downcast_ref::<DeltaScanExec>().expect("Delta scan");
-            assert!(exec.reads_dv_positions());
             for _ in 0..2 {
                 let plan = datafusion::physical_plan::execution_plan::reset_plan_states(
                     Arc::clone(&scan),
@@ -1987,18 +1948,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn filtered_dv_masks_keep_the_short_tail_and_reject_invalid_positions() {
-        let keep = [true, false, false];
-        let selection = filtered_dv_mask(&keep, &Int64Array::from(vec![1, 3, 5])).unwrap();
-        assert_eq!(
-            selection.unwrap(),
-            BooleanArray::from(vec![false, true, true])
-        );
-        assert!(filtered_dv_mask(&keep, &Int64Array::from(vec![-1])).is_err());
-        assert!(filtered_dv_mask(&keep, &Int64Array::from(vec![None])).is_err());
     }
 
     #[tokio::test]
@@ -2045,6 +1994,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(deprecated)]
     async fn test_dv_scan_rejects_row_dropping_child_rewrites() -> TestResult {
         let table = open_fs_path(DV_TABLE_PATH);
         let provider = table.table_provider().await?;
@@ -2092,10 +2042,40 @@ mod tests {
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         );
 
+        let rebuilt: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config.clone());
+        assert!(
+            Arc::new(exec.clone())
+                .with_new_children(vec![rebuilt])
+                .is_ok()
+        );
+
         let parquet_source = config
             .file_source
             .downcast_ref::<ParquetSource>()
             .expect("FileScanConfig must hold ParquetSource");
+        let rebound_config = FileScanConfigBuilder::from(config.clone())
+            .with_source(Arc::new(parquet_source.clone()))
+            .build();
+        let rebound: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(rebound_config);
+        assert!(
+            Arc::new(exec.clone())
+                .with_new_children(vec![rebound])
+                .is_err(),
+            "legacy child replacement must retain the planned Parquet reader"
+        );
+        let mut changed_groups = config.file_groups.clone();
+        changed_groups[0][0].object_meta.size += 1;
+        let changed_config = FileScanConfigBuilder::from(config.clone())
+            .with_file_groups(changed_groups)
+            .with_output_partitioning(config.output_partitioning.clone())
+            .build();
+        let changed: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(changed_config);
+        assert!(
+            Arc::new(exec.clone())
+                .with_new_children(vec![changed])
+                .is_err(),
+            "DV child replacement must retain validated object metadata"
+        );
         let filtered_config = FileScanConfigBuilder::from(config.clone())
             .with_source(Arc::new(parquet_source.with_predicate(physical_lit(false))))
             .build();
@@ -2174,8 +2154,13 @@ mod tests {
         let original_file = source_config.file_groups[0][0].clone();
         let original_file_id = exec
             .dv_state
-            .selection_vectors()
-            .and_then(|vectors| vectors.keys().next().cloned())
+            .entries()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|(_, entry)| entry.keep_mask.is_some())
+                    .map(|(id, _)| id.clone())
+            })
             .expect("fixture must have one deletion vector mask");
 
         let duplicate_file_id = "duplicate".to_string();
@@ -2194,6 +2179,7 @@ mod tests {
 
         let mut duplicate_file = original_file.clone();
         duplicate_file.object_meta.location = duplicate_location.clone();
+        let duplicate_object_meta = duplicate_file.object_meta.clone();
         duplicate_file.partition_values =
             vec![crate::delta_datafusion::file_id::wrap_file_id_value(
                 duplicate_file_id.clone(),
@@ -2207,26 +2193,26 @@ mod tests {
             .build();
         let grouped_input = DataSourceExec::from_data_source(grouped_config);
 
-        let mut selection_vectors = exec.dv_state.selection_vectors().unwrap().as_ref().clone();
-        let duplicate_mask = selection_vectors
+        let mut entries = exec.dv_state.entries().unwrap().as_ref().clone();
+        let duplicate_entry = entries
             .get(&original_file_id)
             .expect("fixture must provide the original mask")
             .clone();
-        selection_vectors.insert(duplicate_file_id.clone(), duplicate_mask);
+        entries.insert(duplicate_file_id.clone(), duplicate_entry);
         let mut identities = exec
             .dv_state
             .physical_file_identities()
-            .expect("fixture must provide sequential DV identities")
+            .expect("fixture must provide physical DV identities")
             .clone();
         identities.insert(
             duplicate_file_id.clone(),
             super::super::PhysicalFileIdentity {
                 object_store_url: source_config.object_store_url.clone(),
-                location: duplicate_location,
+                object_meta: duplicate_object_meta,
             },
         );
-        let dv_state = DvExecutionState::Sequential {
-            selection_vectors: Arc::new(selection_vectors),
+        let dv_state = DvExecutionState::Physical {
+            entries: Arc::new(entries),
             physical_file_identities: Arc::new(identities),
         };
 
@@ -2279,7 +2265,488 @@ mod tests {
     }
 
     // DV test helpers
-    const DV_TABLE_PATH: &str = "../../dat/v0.0.3/reader_tests/generated/deletion_vectors/delta";
+    const DV_TABLE_PATH: &str = "../test/tests/data/deletion_vectors";
+
+    fn physical_dv_fixture() -> TestResult<tempfile::TempDir> {
+        use delta_kernel::actions::deletion_vector_writer::{
+            KernelDeletionVector, StreamingDeletionVectorWriter,
+        };
+        use parquet::arrow::ArrowWriter;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("_delta_log"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut adds = Vec::new();
+        for (file_index, ids) in [vec![0, 1, 2, 3, 4, 5], vec![6, 7]].into_iter().enumerate() {
+            let path = format!("part-{file_index}.parquet");
+            let file = std::fs::File::create(dir.path().join(&path))?;
+            let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), None)?;
+            for group in ids.chunks(3) {
+                writer.write(&RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(arrow_array::Int64Array::from(group.to_vec()))],
+                )?)?;
+                writer.flush()?;
+            }
+            writer.close()?;
+            let mut add = json!({
+                "path": path,
+                "partitionValues": {},
+                "size": std::fs::metadata(dir.path().join(&path))?.len(),
+                "modificationTime": 0,
+                "dataChange": true,
+                "stats": json!({"numRecords": ids.len()}).to_string(),
+            });
+            if file_index == 0 {
+                let dv_path = dir.path().join("dv-0.bin");
+                let mut output = std::fs::File::create(&dv_path)?;
+                let mut writer = StreamingDeletionVectorWriter::new(&mut output);
+                let mut dv = KernelDeletionVector::new();
+                dv.add_deleted_row_indexes([0, 2, 4]);
+                let written = writer.write_deletion_vector(dv)?;
+                writer.finalize()?;
+                add["deletionVector"] = json!({
+                    "storageType": "p",
+                    "pathOrInlineDv": url::Url::from_file_path(dv_path).unwrap().as_str(),
+                    "offset": written.offset,
+                    "sizeInBytes": written.size_in_bytes,
+                    "cardinality": 3,
+                });
+            }
+            adds.push(json!({"add": add}));
+        }
+        let table_schema = json!({"type":"struct","fields":[{
+            "name":"id","type":"long","nullable":false,"metadata":{}
+        }]});
+        let mut actions = vec![
+            json!({"protocol":{"minReaderVersion":3,"minWriterVersion":7,
+                "readerFeatures":["deletionVectors"],"writerFeatures":["deletionVectors"]}}),
+            json!({"metaData":{"id":"c75e5410-d53e-4fb3-b848-2e595cda0001",
+                "format":{"provider":"parquet","options":{}},
+                "schemaString":table_schema.to_string(),"partitionColumns":[],"configuration":{}}}),
+        ];
+        actions.extend(adds);
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000000.json"),
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_dv_fixture_without_ordinals() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataWriter, RowGroupMetaData};
+        use parquet::file::writer::TrackedWrite;
+        use std::io::Write;
+
+        let dir = physical_dv_fixture()?;
+        let path = dir.path().join("part-0.parquet");
+        let bytes = std::fs::read(&path)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone()))?;
+        let original = reader.metadata();
+        let groups = original
+            .row_groups()
+            .iter()
+            .map(|group| {
+                let mut builder = RowGroupMetaData::builder(group.schema_descr_ptr())
+                    .set_column_metadata(group.columns().to_vec())
+                    .set_num_rows(group.num_rows())
+                    .set_total_byte_size(group.total_byte_size())
+                    .set_sorting_columns(group.sorting_columns().cloned());
+                if let Some(offset) = group.file_offset() {
+                    builder = builder.set_file_offset(offset);
+                }
+                builder.build()
+            })
+            .collect::<parquet::errors::Result<Vec<_>>>()?;
+        assert!(groups.iter().all(|group| group.ordinal().is_none()));
+        let metadata = ParquetMetaData::new(original.file_metadata().clone(), groups);
+        let footer_len =
+            u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into()?) as usize;
+        let mut rewritten = Vec::new();
+        let mut output = TrackedWrite::new(&mut rewritten);
+        output.write_all(&bytes[..bytes.len() - 8 - footer_len])?;
+        ParquetMetaDataWriter::new_with_tracked(output, &metadata).finish()?;
+        std::fs::write(path, &rewritten)?;
+
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["size"] = serde_json::json!(rewritten.len());
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    #[derive(Debug)]
+    struct FooterCountingStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        dv_size: u64,
+        dv_reads: std::sync::atomic::AtomicUsize,
+        dv_footer_reads: std::sync::atomic::AtomicUsize,
+        non_dv_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::fmt::Display for FooterCountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FooterCountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for FooterCountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            use object_store::GetRange;
+            use std::sync::atomic::Ordering;
+
+            if location.as_ref().ends_with("part-0.parquet") {
+                self.dv_reads.fetch_add(1, Ordering::Relaxed);
+                if matches!(
+                    opts.range,
+                    Some(GetRange::Bounded(ref range)) if range.end == self.dv_size
+                ) {
+                    self.dv_footer_reads.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if location.as_ref().ends_with("part-1.parquet") {
+                self.non_dv_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.get_opts(location, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_reserved_file_column_name() -> TestResult {
+        let fixture = physical_dv_fixture()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_column(super::super::PHYSICAL_POSITION_COLUMN)
+            .await?;
+        let session = create_session().into_inner();
+        let error = provider
+            .scan(&session.state(), None, &[], None)
+            .await
+            .expect_err("reserved file column name must be rejected");
+        assert!(error.to_string().contains("physical position"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_reserved_parquet_column_name() -> TestResult {
+        use parquet::arrow::ArrowWriter;
+
+        let fixture = physical_dv_fixture()?;
+        let path = fixture.path().join("part-0.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                super::super::PHYSICAL_POSITION_COLUMN,
+                DataType::Int64,
+                false,
+            ),
+        ]));
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path)?, Arc::clone(&schema), None)?;
+        writer.write(&RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![0, 1, 2, 3, 4, 5])),
+                Arc::new(arrow_array::Int64Array::from(vec![0, 1, 2, 3, 4, 5])),
+            ],
+        )?)?;
+        writer.close()?;
+
+        let log = fixture.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().build().await?;
+        let session = create_session().into_inner();
+        let error = provider
+            .scan(&session.state(), None, &[], None)
+            .await
+            .expect_err("reserved on-disk column name must be rejected");
+        assert!(
+            error.to_string().contains("Parquet field collides"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_footer_is_loaded_once_and_reused_by_execution() -> TestResult {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use std::sync::atomic::Ordering;
+
+        let fixture = physical_dv_fixture()?;
+        let dv_bytes = std::fs::read(fixture.path().join("part-0.parquet"))?;
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(dv_bytes))?;
+        assert!(metadata.metadata().row_groups().iter().all(|group| {
+            group.columns().iter().all(|column| {
+                column.column_index_offset().is_some() && column.offset_index_offset().is_some()
+            })
+        }));
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().await?;
+        let session = create_session().into_inner();
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+        let inner = session.runtime_env().object_store(&store_url)?;
+        let store = Arc::new(FooterCountingStore {
+            inner,
+            dv_size: std::fs::metadata(fixture.path().join("part-0.parquet"))?.len(),
+            dv_reads: Default::default(),
+            dv_footer_reads: Default::default(),
+            non_dv_reads: Default::default(),
+        });
+        session
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), store.clone());
+        let plan = provider.scan(&session.state(), None, &[], None).await?;
+        let planned_reads = store.dv_footer_reads.load(Ordering::Relaxed);
+        assert_eq!(planned_reads, 1, "DV footer must be validated once");
+        for _ in 0..2 {
+            collect(Arc::clone(&plan), session.task_ctx()).await?;
+            assert_eq!(
+                store.dv_footer_reads.load(Ordering::Relaxed),
+                planned_reads,
+                "execution must reuse the validated DV footer"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_physical_dv_scan_preserves_live_rows_and_merge_ordinals() -> TestResult {
+        use futures::StreamExt;
+
+        let fixture = physical_dv_fixture()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_row_index_column("row_ordinal")
+            .await?;
+        let session = datafusion::prelude::SessionContext::new_with_config(
+            SessionConfig::new().with_batch_size(2),
+        );
+        session.register_table("t", provider)?;
+        let plan = session
+            .sql("select id, row_ordinal from t")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let mut first = plan.execute(0, session.task_ctx())?;
+        assert!(first.next().await.transpose()?.is_some());
+        drop(first);
+
+        for _ in 0..2 {
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.schema().fields().len() == 2)
+            );
+            assert_batches_sorted_eq!(
+                [
+                    "+----+-------------+",
+                    "| id | row_ordinal |",
+                    "+----+-------------+",
+                    "| 1  | 2           |",
+                    "| 3  | 4           |",
+                    "| 5  | 6           |",
+                    "| 6  | 1           |",
+                    "| 7  | 2           |",
+                    "+----+-------------+",
+                ],
+                &batches
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_with_omitted_on_disk_row_group_ordinals() -> TestResult {
+        let fixture = physical_dv_fixture_without_ordinals()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().await?;
+        let session = create_session().into_inner();
+        let plan = provider.scan(&session.state(), None, &[], None).await?;
+        let batches = collect(plan, session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "| 6  |", "| 7  |",
+                "+----+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_missing_deletion_vector_reaches_both_public_callers() -> TestResult {
+        let fixture = physical_dv_fixture()?;
+        std::fs::remove_file(fixture.path().join("dv-0.bin"))?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().build().await?;
+        let session = create_session().into_inner();
+        assert!(
+            provider
+                .scan(&session.state(), None, &[], None)
+                .await
+                .is_err()
+        );
+        assert!(provider.deletion_vectors(&session.state()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_deletion_vector_cardinality_mismatch_reaches_both_public_callers() -> TestResult {
+        let fixture = physical_dv_fixture()?;
+        let log = fixture.path().join("_delta_log/00000000000000000000.json");
+        let actions = std::fs::read_to_string(&log)?;
+        let changed = actions.replace("\"cardinality\":3", "\"cardinality\":2");
+        assert_ne!(changed, actions);
+        std::fs::write(log, changed)?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().build().await?;
+        let session = create_session().into_inner();
+        assert!(
+            provider
+                .scan(&session.state(), None, &[], None)
+                .await
+                .is_err()
+        );
+        assert!(provider.deletion_vectors(&session.state()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_log_and_parquet_row_count_mismatch() -> TestResult {
+        let fixture = physical_dv_fixture()?;
+        let log = fixture.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["stats"] = serde_json::Value::String(r#"{"numRecords":7}"#.into());
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().build().await?;
+        let session = create_session().into_inner();
+        let error = provider
+            .scan(&session.state(), None, &[], None)
+            .await
+            .expect_err("mismatched physical count must reject the scan");
+        assert!(error.to_string().contains("physical row counts disagree"));
+        Ok(())
+    }
 
     async fn dv_kernel_type_and_int32_scan_plan()
     -> TestResult<(KernelDataType, Arc<KernelScanPlan>)> {
@@ -2381,6 +2848,24 @@ mod tests {
         Ok(batch)
     }
 
+    fn with_positions(
+        batch: RecordBatch,
+        positions: impl Into<arrow_array::Int64Array>,
+    ) -> TestResult<RecordBatch> {
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(
+            super::super::PHYSICAL_POSITION_COLUMN,
+            DataType::Int64,
+            true,
+        )));
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(positions.into()));
+        Ok(RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            columns,
+        )?)
+    }
+
     fn test_scan_stream(
         scan_plan: Arc<KernelScanPlan>,
         kernel_type: KernelDataType,
@@ -2389,6 +2874,20 @@ mod tests {
         file_id_column: Option<String>,
     ) -> DeltaScanStream {
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let input_batches = if scan_plan.contract.retain_row_index {
+            let mut next = 0_i64;
+            input_batches
+                .into_iter()
+                .map(|batch| {
+                    let start = next;
+                    next += batch.num_rows() as i64;
+                    with_positions(batch, (start..next).collect::<Vec<_>>()).unwrap()
+                })
+                .collect()
+        } else {
+            input_batches
+        };
 
         let input_schema = input_batches
             .first()
@@ -2417,20 +2916,34 @@ mod tests {
         let schema_adapter =
             super::super::SchemaAdapter::new(Arc::clone(&scan_plan.contract.result_schema));
         let row_index_field = scan_plan.contract.retained_row_index_field();
+        let present = !selection_vectors.is_empty() || scan_plan.contract.retain_row_index;
+        let entries = present.then(|| {
+            Arc::new(
+                selection_vectors
+                    .into_iter()
+                    .map(|(id, mask)| {
+                        (
+                            id,
+                            DeletionVectorEntry {
+                                keep_mask: Some(mask),
+                                row_count: Some(100),
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        });
         DeltaScanStream {
             scan_plan,
             kernel_type,
             input,
             baseline_metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             transforms: Arc::new(HashMap::new()),
-            selection_vectors: Some(Arc::new(selection_vectors)),
-            reads_dv_positions: false,
-            selection_vector_offsets: HashMap::new(),
+            entries,
             public_file_ids: Arc::new(public_file_ids),
             input_file_id_column,
             file_id_column,
             row_index_field,
-            row_index_by_file: HashMap::new(),
             pending: VecDeque::new(),
             schema_adapter,
         }
@@ -2586,9 +3099,13 @@ mod tests {
     async fn test_batch_project_appends_row_ordinals_from_scan_contract() -> TestResult {
         let (kernel_type, scan_plan) = int32_scan_plan().await?;
         let scan_plan = retain_row_index(scan_plan, "row_ordinal");
-        let batch = value_and_file_id_batch(&[10, 11], &[Some("f1"), Some("f1")], false)?;
+        let batch = with_positions(
+            value_and_file_id_batch(&[10, 11], &[Some("f1"), Some("f1")], false)?,
+            vec![0, 1],
+        )?;
 
-        let mut stream = test_scan_stream(scan_plan, kernel_type, HashMap::new(), Vec::new(), None);
+        let masks = HashMap::from([("f1".to_string(), vec![])]);
+        let mut stream = test_scan_stream(scan_plan, kernel_type, masks, Vec::new(), None);
 
         assert!(stream.schema().column_with_name("row_ordinal").is_some());
         let outputs = stream.batch_project(batch)?;
@@ -2602,13 +3119,17 @@ mod tests {
     async fn test_batch_project_resets_row_ordinals_per_file() -> TestResult {
         let (kernel_type, scan_plan) = int32_scan_plan().await?;
         let scan_plan = retain_row_index(scan_plan, "row_ordinal");
-        let batch = value_and_file_id_batch(
-            &[10, 11, 20, 21],
-            &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
-            false,
+        let batch = with_positions(
+            value_and_file_id_batch(
+                &[10, 11, 20, 21],
+                &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
+                false,
+            )?,
+            vec![0, 1, 0, 1],
         )?;
 
-        let mut stream = test_scan_stream(scan_plan, kernel_type, HashMap::new(), Vec::new(), None);
+        let masks = ["f1", "f2"].map(|id| (id.to_string(), vec![])).into();
+        let mut stream = test_scan_stream(scan_plan, kernel_type, masks, Vec::new(), None);
 
         let outputs = stream.batch_project(batch)?;
         assert_eq!(outputs.len(), 2);
@@ -2658,10 +3179,13 @@ mod tests {
         let (kernel_type, scan_plan) = dv_kernel_type_and_int32_scan_plan().await?;
         let selection_vectors = selection_vectors_f1_f2();
 
-        let batch = value_and_file_id_batch(
-            &[10, 11, 20, 21],
-            &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
-            false,
+        let batch = with_positions(
+            value_and_file_id_batch(
+                &[10, 11, 20, 21],
+                &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
+                false,
+            )?,
+            vec![0, 1, 0, 1],
         )?;
 
         let file_id_idx = file_id_column_idx(&batch, FILE_ID_COLUMN_DEFAULT)?;
@@ -2702,10 +3226,13 @@ mod tests {
         let (kernel_type, scan_plan) = dv_kernel_type_and_int32_scan_plan().await?;
         let selection_vectors = selection_vectors_f1_f2();
 
-        let batch = value_and_file_id_batch(
-            &[10, 11, 20, 21],
-            &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
-            false,
+        let batch = with_positions(
+            value_and_file_id_batch(
+                &[10, 11, 20, 21],
+                &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
+                false,
+            )?,
+            vec![0, 1, 0, 1],
         )?;
 
         let mut stream =
@@ -2732,10 +3259,13 @@ mod tests {
         let (kernel_type, scan_plan) = dv_kernel_type_and_int32_scan_plan().await?;
         let selection_vectors = selection_vectors_f1_f2();
 
-        let batch = value_and_file_id_batch(
-            &[10, 20, 11, 21],
-            &[Some("f1"), Some("f2"), Some("f1"), Some("f2")],
-            false,
+        let batch = with_positions(
+            value_and_file_id_batch(
+                &[10, 20, 11, 21],
+                &[Some("f1"), Some("f2"), Some("f1"), Some("f2")],
+                false,
+            )?,
+            vec![0, 0, 1, 1],
         )?;
 
         let mut stream = test_scan_stream(
@@ -2761,6 +3291,71 @@ mod tests {
 
         assert_eq!(kept, vec![10, 21]);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_batch_project_handles_position_before_file_id() -> TestResult {
+        let (kernel_type, scan_plan) = dv_kernel_type_and_int32_scan_plan().await?;
+        let batch = with_positions(
+            value_and_file_id_batch(&[10, 11], &[Some("f1"), Some("f1")], false)?,
+            vec![0, 1],
+        )?
+        .project(&[0, 2, 1])?;
+        let mut stream = test_scan_stream(
+            scan_plan,
+            kernel_type,
+            HashMap::from([("f1".to_string(), vec![true, false])]),
+            Vec::new(),
+            None,
+        );
+
+        let outputs = stream.batch_project(batch)?;
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            outputs[0]
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int32Type>()
+                .values(),
+            &[10]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_deletion_follows_physical_position_when_batches_arrive_out_of_order() -> TestResult
+    {
+        use futures::StreamExt;
+
+        let (kernel_type, scan_plan) = dv_kernel_type_and_int32_scan_plan().await?;
+        let first = with_positions(
+            value_and_file_id_batch(&[11], &[Some("f1")], false)?,
+            vec![1],
+        )?;
+        let second = with_positions(
+            value_and_file_id_batch(&[10], &[Some("f1")], false)?,
+            vec![0],
+        )?;
+        let mut stream = test_scan_stream(
+            scan_plan,
+            kernel_type,
+            HashMap::from([("f1".to_string(), vec![true, false])]),
+            vec![first, second],
+            None,
+        );
+
+        let mut kept = Vec::new();
+        while let Some(batch) = stream.next().await.transpose()? {
+            kept.extend(
+                batch
+                    .column(0)
+                    .as_primitive::<arrow::datatypes::Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+        assert_eq!(kept, vec![10]);
         Ok(())
     }
 
@@ -2914,10 +3509,13 @@ mod tests {
         let (kernel_type, scan_plan) = dv_kernel_type_and_int32_scan_plan().await?;
         let selection_vectors = selection_vectors_f1_f2();
 
-        let batch = value_and_file_id_batch(
-            &[10, 11, 20, 21],
-            &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
-            false,
+        let batch = with_positions(
+            value_and_file_id_batch(
+                &[10, 11, 20, 21],
+                &[Some("f1"), Some("f1"), Some("f2"), Some("f2")],
+                false,
+            )?,
+            vec![0, 1, 0, 1],
         )?;
 
         let mut stream = test_scan_stream(
@@ -2997,39 +3595,70 @@ mod tests {
         Ok(())
     }
 
-    #[rstest::rstest]
-    #[case::empty(vec![], vec![2], vec![None])]
-    #[case::short(
-        vec![true, false, true], vec![5, 2],
-        vec![Some(vec![true, false, true, true, true]), None]
-    )]
-    #[case::boundaries(
-        vec![true, false, false, true], vec![2, 2, 1],
-        vec![Some(vec![true, false]), Some(vec![false, true]), None]
-    )]
-    #[case::zero_batch(
-        vec![false, true], vec![0, 1, 3],
-        vec![Some(vec![]), Some(vec![false]), Some(vec![true, true, true])]
-    )]
-    #[case::multiple_batches(
-        vec![true, false, true, false, true, true, false, true, false, true],
-        vec![3, 3, 5, 5],
-        vec![Some(vec![true, false, true]), Some(vec![false, true, true]),
-             Some(vec![false, true, false, true, true]), None]
-    )]
-    fn test_dv_mask_cursors_preserve_padding_and_batch_boundaries(
-        #[case] mask: Vec<bool>,
-        #[case] batches: Vec<usize>,
-        #[case] expected: Vec<Option<Vec<bool>>>,
-    ) {
-        for _execution in 0..2 {
-            let mut offset = 0;
-            let actual: Vec<_> = batches
-                .iter()
-                .map(|&rows| consume_dv_mask(&mask, &mut offset, rows))
-                .collect();
-            assert_eq!(actual, expected);
-            assert!(offset <= mask.len());
+    #[tokio::test]
+    async fn test_dv_rejects_invalid_physical_positions_and_unknown_file() -> TestResult {
+        let (kernel_type, scan_plan) = dv_kernel_type_and_int32_scan_plan().await?;
+        let mut stream = test_scan_stream(
+            scan_plan,
+            kernel_type,
+            HashMap::from([("f1".to_string(), vec![true, false])]),
+            Vec::new(),
+            None,
+        );
+        stream.entries = Some(Arc::new(HashMap::from([(
+            "f1".to_string(),
+            DeletionVectorEntry {
+                keep_mask: Some(vec![true, false]),
+                row_count: Some(3),
+            },
+        )])));
+        for position in [None, Some(-1), Some(3), Some(i64::MAX)] {
+            let batch = with_positions(
+                value_and_file_id_batch(&[10], &[Some("f1")], false)?,
+                vec![position],
+            )?;
+            assert!(stream.batch_project(batch).is_err());
         }
+        let unknown = with_positions(
+            value_and_file_id_batch(&[10], &[Some("unknown")], false)?,
+            vec![0],
+        )?;
+        assert!(stream.batch_project(unknown).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_with_runtime_filter_accepts_coalesced_input() -> TestResult {
+        // A runtime file filter only skips whole files, so a scan with deletion vectors accepts
+        // its Parquet filter, and the inputs that optimizer rules create, such as a merge of its
+        // partitions.
+        let table = open_fs_path(DV_TABLE_PATH);
+        let predicates = Arc::new(std::sync::OnceLock::new());
+        let provider = crate::delta_datafusion::table_provider::next::DeltaScan::builder()
+            .with_log_store(table.log_store())
+            .build()
+            .await?
+            .with_runtime_file_filter(Arc::clone(&predicates));
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+        assert!(exec.dv_state.is_present());
+
+        let coalesced: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(Arc::clone(&exec.input)));
+        let scan = Arc::new(exec.clone()).replace_children(
+            vec![coalesced],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+
+        // Skip all files. The scan reads its rebuilt input and returns no rows.
+        predicates
+            .set(vec![datafusion::prelude::lit(false)])
+            .unwrap();
+        let batches = datafusion::physical_plan::collect(scan, session.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        Ok(())
     }
 }
