@@ -539,6 +539,11 @@ mod tests {
         // Original file masked (kept) + one appended file with the updated rows.
         assert_eq!(table.snapshot()?.log_data().num_files(), 2);
 
+        // Flattened, the unmasked file's row has a null descriptor.
+        let actions = table.snapshot()?.add_actions_table(true)?;
+        let cardinality = actions.column_by_name("deletion_vector.cardinality");
+        assert_eq!(cardinality.unwrap().null_count(), 1);
+
         // b,c updated to 20,30; a untouched; count unchanged.
         let data = get_data_sorted(&table, "id,value").await;
         let mut pairs = Vec::new();

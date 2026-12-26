@@ -449,14 +449,26 @@ impl Snapshot {
             .table_configuration()
             .is_feature_supported(&TableFeature::DeletionVectors)
         {
-            let deletion_vector_field = scan_row_schema()
-                .field("deletionVector")
-                .ok_or_else(|| DeltaTableError::SchemaMismatch {
-                    msg: "deletionVector field not found in scan row schema".to_string(),
-                })?
-                .with_name("deletion_vector");
+            let deletion_vector_field =
+                scan_row_schema().field("deletionVector").ok_or_else(|| {
+                    DeltaTableError::SchemaMismatch {
+                        msg: "deletionVector field not found in scan row schema".to_string(),
+                    }
+                })?;
+            let DataType::Struct(descriptor) = deletion_vector_field.data_type() else {
+                return Err(DeltaTableError::SchemaMismatch {
+                    msg: "deletionVector is not a struct".to_string(),
+                });
+            };
+            // Flattening gives each child the struct's nulls (files without a vector).
+            let children = descriptor
+                .fields()
+                .map(|field| StructField::nullable(field.name(), field.data_type().clone()));
             expressions.push(column_expr_ref!("deletionVector"));
-            fields.push(deletion_vector_field);
+            fields.push(StructField::nullable(
+                "deletion_vector",
+                DataType::try_struct_type(children)?,
+            ));
         }
 
         let expression = Expression::Struct(expressions, None);
