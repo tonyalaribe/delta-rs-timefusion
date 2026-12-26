@@ -24,9 +24,9 @@ use parquet::file::properties::WriterProperties;
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::SchemaRef;
 
+use crate::datafile::DeltaWriterProperties;
 use crate::kernel::transaction::CommitBuilder;
 use crate::kernel::{Action, Add, EagerSnapshot};
-use crate::datafile::DeltaWriterProperties;
 use crate::logstore::{LogStoreRef, with_operation};
 use crate::operations::delete::DV_ROW_INDEX_COL;
 use crate::operations::deletion_vectors::{FileDeletion, write_deletion_vectors};
@@ -477,8 +477,13 @@ mod tests {
         );
     }
 
+    /// With `masked_first`, the target file already carries a DV, so the matched rows' ranks
+    /// among survivors differ from their physical positions.
+    #[rstest::rstest]
     #[tokio::test]
-    async fn merge_dv_update_masks_and_appends_matched_rows() -> DeltaResult<()> {
+    async fn merge_dv_update_masks_and_appends_matched_rows(
+        #[values(false, true)] masked_first: bool,
+    ) -> DeltaResult<()> {
         let dtype = |p| DeltaType::Primitive(p);
         let schema = StructType::try_new(vec![
             StructField::new("id", dtype(PrimitiveType::String), true),
@@ -497,6 +502,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.snapshot()?.log_data().num_files(), 1);
+        let table = if masked_first {
+            let delete = table.delete().with_deletion_vectors(true);
+            delete
+                .with_predicate(col("id").eq(datafusion::prelude::lit("a")))
+                .await?
+                .0
+        } else {
+            table
+        };
 
         let session = create_session().into_inner().state();
         table.update_datafusion_session(&session)?;
@@ -537,14 +551,15 @@ mod tests {
             }
         }
         pairs.sort();
-        assert_eq!(
-            pairs,
-            vec![
-                ("a".to_string(), 1),
-                ("b".to_string(), 20),
-                ("c".to_string(), 30),
-            ]
-        );
+        let mut expected = vec![
+            ("a".to_string(), 1),
+            ("b".to_string(), 20),
+            ("c".to_string(), 30),
+        ];
+        if masked_first {
+            expected.remove(0);
+        }
+        assert_eq!(pairs, expected);
         Ok(())
     }
 }

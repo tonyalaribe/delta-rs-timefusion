@@ -406,7 +406,9 @@ mod tests {
                     .with_session_state(session.clone())
                     .with_deletion_vectors(true)
                     .await?;
-                let fresh = (lo as u64..=hi as u64).filter(|p| deleted.insert(*p)).count();
+                let fresh = (lo as u64..=hi as u64)
+                    .filter(|p| deleted.insert(*p))
+                    .count();
                 assert_eq!(metrics.num_deleted_rows, Some(fresh));
                 table = next;
 
@@ -416,9 +418,14 @@ mod tests {
                     add.deletion_vector.as_ref().unwrap(),
                 )
                 .await?;
-                assert_eq!(dv.iter().collect::<HashSet<_>>(), deleted, "masked positions");
-                let survivors: Vec<i32> =
-                    (0..ROWS).filter(|v| !deleted.contains(&(*v as u64))).collect();
+                assert_eq!(
+                    dv.iter().collect::<HashSet<_>>(),
+                    deleted,
+                    "masked positions"
+                );
+                let survivors: Vec<i32> = (0..ROWS)
+                    .filter(|v| !deleted.contains(&(*v as u64)))
+                    .collect();
                 let data = get_data_sorted(&table, "value").await;
                 assert_eq!(sorted_values(&data), survivors, "surviving rows");
             }

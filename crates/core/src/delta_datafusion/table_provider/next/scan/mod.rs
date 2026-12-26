@@ -35,15 +35,11 @@ use datafusion::{
         internal_datafusion_err, plan_err, stats::Precision,
     },
     datasource::physical_plan::{
-        ParquetSource,
-        parquet::metadata::DFParquetMetadata,
-        wrap_partition_type_in_dict, wrap_partition_value_in_dict,
+        ParquetSource, parquet::metadata::DFParquetMetadata, wrap_partition_type_in_dict,
+        wrap_partition_value_in_dict,
     },
     error::DataFusionError,
-    execution::{
-        cache::cache_manager::FileMetadataCache,
-        object_store::ObjectStoreUrl,
-    },
+    execution::{cache::cache_manager::FileMetadataCache, object_store::ObjectStoreUrl},
     physical_expr::{LexOrdering, Partitioning, conjunction, expressions::Column},
     physical_plan::{
         ExecutionPlan, PhysicalExpr,
@@ -144,7 +140,14 @@ pub(super) async fn execution_plan(
     }
 
     let started = std::time::Instant::now();
-    let replayed = replay_files(Arc::clone(&engine), &scan_plan, config.clone(), stream, file_selection).await?;
+    let replayed = replay_files(
+        Arc::clone(&engine),
+        &scan_plan,
+        config.clone(),
+        stream,
+        file_selection,
+    )
+    .await?;
     record_plan_phase(PlanPhase::Replay, started);
 
     let file_id_field = scan_plan.contract.file_id_field.clone();
@@ -365,6 +368,7 @@ async fn derive_common_ordering(
     cache: Arc<FileMetadataCache>,
     files: &[PartitionedFile],
     read_schema: SchemaRef,
+    metadata_size_hint: Option<usize>,
 ) -> Option<(LexOrdering, Vec<FooterSortStats>, Vec<bool>)> {
     use datafusion::physical_expr::expressions::Column;
     // Fetch footers concurrently (bounded). On a cold metadata cache a scan can span hundreds
@@ -385,6 +389,7 @@ async fn derive_common_ordering(
             async move {
                 let meta = DFParquetMetadata::new(store.as_ref(), &object_meta)
                     .with_file_metadata_cache(Some(cache))
+                    .with_metadata_size_hint(metadata_size_hint)
                     .fetch_metadata()
                     .await
                     .ok();
@@ -1632,6 +1637,7 @@ async fn get_read_plan(
             metadata_cache.clone(),
             &files,
             parquet_read_schema.clone(),
+            metadata_size_hint,
         )
         .await;
         record_plan_phase(PlanPhase::FooterOrdering, started);
@@ -2372,6 +2378,7 @@ mod tests {
                 .get_file_metadata_cache(),
             &files,
             schema.clone(),
+            None,
         )
         .await
         .expect("sorted footer");
