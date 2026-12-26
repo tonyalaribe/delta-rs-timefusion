@@ -361,6 +361,70 @@ mod tests {
         assert_eq!(add.deletion_vector.unwrap().cardinality, 4);
         Ok(())
     }
+
+    /// Masked deletes address rows by the position the scan reports, so on a file that already
+    /// has a DV that position must be the physical one, not the row's rank among survivors.
+    /// `value` equals the physical position throughout.
+    #[tokio::test]
+    async fn masked_deletes_over_an_existing_dv_hit_exact_physical_rows() -> DeltaResult<()> {
+        use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+        use parquet::file::properties::WriterProperties;
+
+        const ROWS: i32 = 64;
+        for (partitions, pushdown) in [(1, false), (4, false), (4, true)] {
+            let config = SessionConfig::new()
+                .with_target_partitions(partitions)
+                .with_batch_size(5)
+                .set_bool("datafusion.execution.parquet.pushdown_filters", pushdown);
+            let session = Arc::new(SessionContext::new_with_config(config).state());
+            let schema = StructType::try_new(vec![StructField::new(
+                "value",
+                DataType::Primitive(PrimitiveType::Integer),
+                true,
+            )])
+            .unwrap();
+            let table = DeltaTable::new_in_memory()
+                .create()
+                .with_columns(schema.fields().cloned())
+                .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+                .await?
+                .write(vec![values_batch(0..ROWS)])
+                .with_writer_properties(
+                    WriterProperties::builder()
+                        .set_max_row_group_row_count(Some(8))
+                        .build(),
+                )
+                .await?;
+
+            let mut deleted: HashSet<u64> = [0, 1, 3, 9, 17, 18, 40].into();
+            let mut table = commit_dv(table, deleted.iter().copied().collect()).await?;
+            // Straddles masked rows and row groups, then a pruned tail group, then a point.
+            for (lo, hi) in [(2, 20), (58, 63), (41, 41)] {
+                let (next, metrics) = table
+                    .delete()
+                    .with_predicate(col("value").between(lit(lo), lit(hi)))
+                    .with_session_state(session.clone())
+                    .with_deletion_vectors(true)
+                    .await?;
+                let fresh = (lo as u64..=hi as u64).filter(|p| deleted.insert(*p)).count();
+                assert_eq!(metrics.num_deleted_rows, Some(fresh));
+                table = next;
+
+                let add = single_file_add(&table).await;
+                let dv = read_existing_dv(
+                    table.log_store().as_ref(),
+                    add.deletion_vector.as_ref().unwrap(),
+                )
+                .await?;
+                assert_eq!(dv.iter().collect::<HashSet<_>>(), deleted, "masked positions");
+                let survivors: Vec<i32> =
+                    (0..ROWS).filter(|v| !deleted.contains(&(*v as u64))).collect();
+                let data = get_data_sorted(&table, "value").await;
+                assert_eq!(sorted_values(&data), survivors, "surviving rows");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Build the Remove tombstone matching an existing Add (carrying its current DV, if any).
