@@ -449,8 +449,9 @@ impl Snapshot {
             .table_configuration()
             .is_feature_supported(&TableFeature::DeletionVectors)
         {
+            let scan_row_schema = scan_row_schema();
             let deletion_vector_field =
-                scan_row_schema().field("deletionVector").ok_or_else(|| {
+                scan_row_schema.field("deletionVector").ok_or_else(|| {
                     DeltaTableError::SchemaMismatch {
                         msg: "deletionVector field not found in scan row schema".to_string(),
                     }
